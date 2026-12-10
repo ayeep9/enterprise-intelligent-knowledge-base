@@ -1,0 +1,43 @@
+# ===================================================================
+# Git 属性规范
+# 目标：统一换行符，避免 Windows / Linux 协作时出现 "LF will be replaced by CRLF" 噪音
+# ===================================================================
+
+# 默认：由 Git 自动识别文本文件，仓库内统一保存为 LF
+* text=auto eol=lf
+
+# ---------- 明确按文本处理的源码与配置 ----------
+*.java    text diff=java
+*.xml     text
+*.yml     text
+*.yaml    text
+*.properties text
+*.sql     text
+*.md      text
+*.json    text
+*.ts      text
+*.vue     text
+*.css     text
+*.html    text
+*.sh      text eol=lf
+
+# Windows 批处理必须保留 CRLF，否则 cmd 解析异常
+*.bat     text eol=crlf
+*.cmd     text eol=crlf
+*.ps1     text eol=crlf
+
+# ---------- 二进制文件：禁止任何换行符转换与 diff ----------
+*.jar     binary
+*.war     binary
+*.png     binary
+*.jpg     binary
+*.jpeg    binary
+*.gif     binary
+*.ico     binary
+*.pdf     binary
+*.docx    binary
+*.xlsx    binary
+
+# ---------- 语言统计：不把锁文件与构建产物计入仓库语言构成 ----------
+package-lock.json   -diff linguist-generated
+pnpm-lock.yaml      -diff linguist-generated

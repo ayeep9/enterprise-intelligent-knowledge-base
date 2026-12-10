@@ -1,0 +1,15 @@
+# 【P4-04】Grafana 数据源：指向同一 compose 网络内的 prometheus 服务。
+# uid 固定为 prometheus，便于看板 JSON 与文档示例直接引用。
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 15s
+      httpMethod: POST

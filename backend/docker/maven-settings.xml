@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Maven 构建配置（仅用于容器内构建镜像，不影响宿主机 ~/.m2/settings.xml）
+
+  为什么需要它：容器内直连 repo.maven.apache.org 拉依赖经常超时（阶段10 首次构建
+  就因为中央仓库连接超时失败过），因此统一改走阿里云公共仓库。
+  mirrorOf 取 central：默认的依赖仓库与插件仓库 id 都是 central，一个镜像即可同时覆盖。
+
+  使用方式见 backend/Dockerfile 的 builder 阶段（COPY 到 /root/.m2/settings.xml）。
+-->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0
+                              https://maven.apache.org/xsd/settings-1.0.0.xsd">
+
+    <mirrors>
+        <mirror>
+            <id>aliyunmaven</id>
+            <name>阿里云公共仓库</name>
+            <mirrorOf>central</mirrorOf>
+            <url>https://maven.aliyun.com/repository/public</url>
+        </mirror>
+    </mirrors>
+
+    <!-- 容器内的本地仓库路径（与 Dockerfile 的缓存挂载目录保持一致） -->
+    <localRepository>/root/.m2/repository</localRepository>
+</settings>

@@ -1,0 +1,57 @@
+# 【P3-33】集群广播式预热调度配置（Nacos dataId: kb-rag-cache-warmup-cluster.yml）
+#
+# 作用：一次触发，把"预热某个知识库"的指令广播给集群内所有在线实例；
+#       每个实例用 P3-32 的原生预热逻辑独立执行，只暖自己的本地 L1。
+#
+# 用法（Nacos 控制台新建配置，或在隔离栈里用 curl 推送）：
+#   curl -X POST "http://127.0.0.1:28848/nacos/v1/cs/configs" \
+#        --data-urlencode "dataId=kb-rag-cache-warmup-cluster.yml" \
+#        --data-urlencode "group=DEFAULT_GROUP" \
+#        --data-urlencode "content@kb-rag-cache-warmup-cluster.yml"
+#
+# 优先级：系统环境变量 > Nacos（本文件） > application-*.yml 默认值
+#        —— compose 里 KB_RAG_CACHE_WARMUP_CLUSTER_* 默认全部注释，就是为了不挡这里的热更新。
+#
+# 配置分组分工（P3-20 ~ P3-33 共 14 个 dataId，互不覆盖）：
+#   kb-rag-cache.yml                  分层缓存（L1/L2、TTL、排除规则）
+#   kb-rag-cache-pubsub.yml           P3-30 跨实例 L1 失效广播
+#   kb-rag-cache-kb-index.yml         P3-31 KB 反向索引
+#   kb-rag-cache-warmup.yml           P3-32 单实例异步预热（线程池/样本/超时）
+#   kb-rag-cache-warmup-cluster.yml   P3-33 集群广播调度（本文件）
+#
+# 校验规则（非法配置会被拒绝，保留上一版快照并打 WARN）：
+#   - enable=false 时子项一律不校验（关掉功能不该被非法子项阻断）
+#   - channel-name 不能为空、不超过 200 字符
+#   - msg-expire-sec 必须在 5 ~ 3600
+#   - max-concurrent-dispatch 必须在 1 ~ 8
+#
+# 与 P3-32 的边界：本文件只管"指令怎么分发"，预热怎么跑（线程池、样本上限、单条超时、TTL 倍率）
+#   仍然由 kb-rag-cache-warmup.yml 决定，两者独立生效。
+
+kb:
+  rag:
+    cache-warmup-cluster:
+      # 总开关：false=集群调度关闭，触发时自动降级为本地单实例预热（等价 P3-32）
+      enable: true
+      # 独立 Pub/Sub 信道：与 P3-30 失效广播信道（kb:rag:cache:invalidate:broadcast）完全隔离
+      channel-name: rag:cache:warmup:cluster:cmd
+      # 指令有效期（秒）：过期消息直接丢弃，避免 Redis 里堆积的陈旧指令被补跑
+      msg-expire-sec: 60
+      # 本机分发并发上限：同一实例同时最多跑几个预热任务（不占业务检索线程池）
+      max-concurrent-dispatch: 2
+      # 是否允许触发者本机也执行：false=只广播、本机不跑（用于把预热集中到专用节点）
+      allow-self-execute: true
+      # 【P3-34】报表开关：true=各实例预热后把任务快照写入 Redis Hash，可按 cmdId 跨实例汇总
+      report-enable: true
+      # 【P3-34】报表存活时间（秒，60~86400）：到期 Redis 自动清理，不做持久化、不做长期审计
+      report-ttl-sec: 3600
+      # 【P3-34】报表键前缀：{prefix}:{cmdId}（Hash，field=instanceId）+ {prefix}:index:{kbId}（ZSet）
+      report-hash-prefix: kb:rag:warmup:report
+      # 【P3-34】单实例最多保留的错误摘要条数（1~20）
+      report-max-error-lines: 5
+      # 【P3-35】集群消费侧受限只读安全上下文：v2 指令按 triggerUserId 构造临时身份，
+      # 只附加下面这一个只读权限码（不带 token、不带角色、不可续期）。
+      # 关闭后 v2 指令会因订阅线程没有 SecurityContext 而鉴权失败（P3-33 现象）。
+      security-enable: true
+      security-read-only-permission-code: kb:search
+      security-context-ttl-sec: 120

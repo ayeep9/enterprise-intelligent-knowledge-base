@@ -1,0 +1,36 @@
+# 【P3-24】RAG 请求级 Redis 批量 pipeline 配置（Data ID: kb-rag-redis-batch.yml / Group: DEFAULT_GROUP / 格式: YAML）
+#
+# 用法：
+#   1）Nacos 控制台 → 配置管理 → 新建配置：Data ID = kb-rag-redis-batch.yml，Group = DEFAULT_GROUP，格式 = YAML
+#   2）或命令行推送（隔离环境控制台端口 28849、API 端口 28848）：
+#      curl -X POST 'http://127.0.0.1:28848/nacos/v1/cs/configs' \
+#        -d 'dataId=kb-rag-redis-batch.yml' -d 'group=DEFAULT_GROUP' -d 'type=yaml' \
+#        --data-urlencode 'content@kb-rag-redis-batch.yml'
+#
+# 优先级：系统环境变量 > Nacos（本文件） > application-*.yml 默认值
+#   —— compose 里对应的 KB_RAG_REDIS_BATCH_* 默认全部注释，就是为了让 Nacos 能生效。
+#
+# 校验规则（非法值会被拒绝，保留上一版快照，只打 WARN）：
+#   - batchThreshold           1 ~ 500
+#   - maxBatchSize             1 ~ 1000，且必须 >= batchThreshold
+#   - batchWaitNanos           0 ~ 5_000_000_000
+#   - pipelineExcludeKeys      最多 200 条，单条最长 200 字符
+#   - 总开关 enableBatchPipeline=false 时，上述子项不做校验（允许先关开关再清理脏配置）
+#
+# 与 P3-23 的边界：本组只决定「合并几次往返」，单次往返的超时/日志/指标仍由
+# kb.rag.redis.global 与缓存链路的 slow-timeout-ms 决定，两者正交。
+
+kb:
+  rag:
+    redis:
+      batch:
+        # 批量总开关：false = 完全退回 P3-23 行为（每次读取各自往返、各自超时）
+        enable-batch-pipeline: true
+        # 合并阈值：本次可预取的 key 数少于此值时不合并
+        batch-threshold: 3
+        # 单次合并上限（key 数 = 6 类配置前缀 × 有效库数）
+        max-batch-size: 20
+        # 合并窗口（纳秒）
+        batch-wait-nanos: 10000
+        # 排除前缀：命中即不参与批量（长任务/锁/持久键，例如 kb:parse、kb:async）
+        pipeline-exclude-keys: []

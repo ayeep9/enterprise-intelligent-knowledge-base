@@ -1,0 +1,100 @@
+# ===================================================================
+# Docker 部署环境配置（阶段10）
+#
+# 激活方式：SPRING_PROFILES_ACTIVE=docker（见 deploy/docker-compose.yml）
+#
+# 与 dev 的差别：
+#   1. 不打印 SQL：开发期打印 SQL 便于学习，容器里会让日志量爆炸、拖慢吞吐；
+#   2. 关闭跨域：容器部署时前端由 Nginx 托管并反代 /api，同源访问不需要 CORS；
+#   3. 日志级别收敛为 info（dev 是 com.enterprise.kb=debug）。
+#
+# 连接信息全部走环境变量，容器之间用服务名互访：
+#   KB_DB_HOST=mysql  KB_MILVUS_HOST=milvus  SPRING_DATA_REDIS_HOST=redis  KB_MINIO_ENDPOINT=http://minio:9000
+# ===================================================================
+spring:
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${KB_DB_HOST:mysql}:${KB_DB_PORT:3306}/${KB_DB_NAME:kb_db}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true
+    hikari:
+      pool-name: KbHikariPool
+      # 【E-05】池大小可随容器规格调（IT 在宿主机跑时每个测试上下文各持一池，
+      #   容器内运行态则只有一个池，按 .env 的 KB_DB_POOL_* 给值）
+      minimum-idle: ${KB_DB_POOL_MIN:5}
+      maximum-pool-size: ${KB_DB_POOL_MAX:20}
+      connection-timeout: 30000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+
+  # 【E-05】本编排不含 Nacos 配置中心（无 nacos 容器、不传 KB_RAG_NACOS_* 变量）：
+  #   因此**不声明** spring.config.import=nacos: 条目，全部配置由本地 yml 兜底。
+  #   fail-fast / import-check / compatibility-verifier 三项启动期校验已统一收敛到
+  #   application.yml，本 profile 不再重复声明（历史漏配曾导致容器启动直接崩溃）。
+  # 【E-06】Nacos 地址（`spring.cloud.nacos.config.server-addr: ${KB_RAG_NACOS_SERVER_ADDR:}`）
+  #   同样收敛在 application.yml：基础编排不传该变量 → 空串 → NacosChecker 报"未配置"并被关闭；
+  #   叠加 docker-compose.nacos.yml 时由 compose 注入 `nacos:8848`，前置健康预检才会真正探测。
+  #   注意 docker profile **不从 Nacos 拉配置**（容器环境全走环境变量），该地址只用于就绪探测。
+
+kb:
+  app:
+    stage: 阶段10-Docker部署
+  cors:
+    # 空列表：容器部署为同源访问（Nginx 反代 /api），无需放行任何跨域来源
+    allowed-origin-patterns: ""
+
+mybatis-plus:
+  configuration:
+    # 关闭 SQL 打印（dev 为 StdOutImpl）
+    log-impl: org.apache.ibatis.logging.nologging.NoLoggingImpl
+
+logging:
+  level:
+    root: info
+    com.enterprise.kb: info
+    org.springframework.web: info
+    org.springframework.security: info
+
+# ------------------------------------------------------------------
+# 【E-06】docker：开启完整预检（E-05 编排的 kb-stack 六容器）
+#   - mysql：强依赖，compose 已用 service_healthy 保证先就绪；
+#   - redis / milvus / minio：弱依赖，失败按 SKIP 继续（缓存可退化、检索报可读错误）；
+#   - nacos：本编排**不含 nacos 容器**（E-05 决策，配置全走环境变量），
+#     所以这里显式关掉探测；如启用 `--profile nacos` 起 Nacos，则把
+#     APP_ENV_HEALTHCHECK_COMPONENTS_NACOS_ENABLED 设为 true 并注入地址。
+# ------------------------------------------------------------------
+app:
+  env:
+    health-check:
+      enabled: true
+      strategy: SKIP
+      connect-timeout-ms: 3000
+      retry-count: 2
+      retry-backoff-ms: 500
+      components:
+        nacos:
+          enabled: false
+  # 【E-07】Actuator 运维端点：容器内要求合法 JWT（与 E03 Bearer 同一套校验器）
+  #   APP_ACTUATOR_ACCESSMODE / APP_ACTUATOR_IPWHITELIST 可覆盖
+  actuator:
+    enabled: true
+    access-mode: TOKEN
+    custom-endpoints-enabled: true
+    runtime-health-enabled: true
+    runtime-health-cache-ms: 30000
+
+# ------------------------------------------------------------------
+# 【E-07】docker：运维端点全开（含 env-precheck），访问要求合法 JWT
+#   - 容器网络内可能被同网段访问，因此不像 dev 那样免鉴权；
+#   - 健康探针 / Prometheus 抓取走 /actuator/health、/actuator/prometheus，永远免认证，
+#     所以 compose 的 healthcheck 不受本组策略影响；
+#   - runtime-health-enabled=true：容器里依赖恢复/掉线频繁，实时层比启动快照更有用，
+#     30s 缓存避免探针风暴。
+# ------------------------------------------------------------------
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,env-precheck,rag,cache,redis,cache-pubsub,cache-kb-index,cache-warmup,cache-warmup-cluster,cache-warmup-report,cache-warmup-reconcile
+  endpoint:
+    health:
+      # 容器内网可见，暴露分层明细（startupPreCheck / runtimeDependencyCheck / application）
+      show-details: always

@@ -1,0 +1,278 @@
+# ===================================================================
+# 企业智能知识库系统 —— 全栈 Docker Compose 编排（阶段10）
+#
+# 一次编排六个服务：MySQL / Redis / Milvus / MinIO / 后端 Spring Boot / 前端 Nginx
+#
+# 启动：powershell -ExecutionPolicy Bypass -File scripts\deploy-up.ps1
+# 日志：powershell -ExecutionPolicy Bypass -File scripts\deploy-logs.ps1 [-Service backend]
+# 停机：powershell -ExecutionPolicy Bypass -File scripts\deploy-down.ps1 [-RemoveData]
+# 冒烟：powershell -ExecutionPolicy Bypass -File scripts\deploy-smoke.ps1
+#
+# 关于"容器常驻"（本阶段要解决的问题之一）：
+#   所有服务都配了 restart: unless-stopped。Docker 守护进程负责守护容器进程，
+#   因此**关闭终端窗口、退出 SSH 会话都不会影响服务**——这与"用 nohup/后台作业跑
+#   java -jar"完全不同：后者的父进程一退，服务就随之被杀掉。
+#
+# 【E-06】可选 Nacos 编排（默认不起）：
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.nacos.yml \
+#       --profile nacos up -d
+#   该 override 会加入 nacos 服务（带 readiness 健康检查），并让 backend 依赖其 service_healthy，
+#   同时打开 backend 的 nacos 预检开关；基础编排保持"无 Nacos"不变（E-05 决策）。
+#
+# 关于端口：只暴露真正需要从宿主机访问的两个入口（前端 Nginx 与后端），
+#   MySQL/Redis/Milvus/MinIO 仅在容器网络内可达（生产实践；需要调试时用
+#   docker compose exec 进容器，例如 docker compose exec mysql mysql -uroot -p）。
+#   宿主机端口用 8090/8081 而不是 80/8080，是为了能与本地开发环境（8080/5173）并存。
+# ===================================================================
+name: kb-stack
+
+services:
+  # ---------------------------------------------------------------- MySQL
+  mysql:
+    image: mysql:8.0
+    container_name: kb-stack-mysql
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-time-zone=+08:00
+      # 把每次死锁的完整锁信息写进 MySQL 错误日志（docker compose logs mysql 可见）。
+      # 容器里的业务账号默认没有 PROCESS 权限、读不了 SHOW ENGINE INNODB STATUS，
+      # 这个开关保证死锁现场无论如何都留得下来（R-22 可观测性）
+      - --innodb-print-all-deadlocks=ON
+      # 【E-05】full-test 在宿主机跑时会产生多个测试上下文、每个各持一份连接池，
+      #   默认 max_connections=151 会被打满（CannotGetJdbcConnection），这里抬到 500。
+      - --max-connections=500
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${KB_DB_NAME}
+      MYSQL_USER: ${KB_DB_USERNAME}
+      MYSQL_PASSWORD: ${KB_DB_PASSWORD}
+      TZ: Asia/Shanghai
+    ports:
+      # 【E-05】把 MySQL 映射到宿主，便于在宿主机直接跑 full-test（IT 连 compose 中间件）
+      - "${KB_DB_HOST_PORT:-13316}:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      # 【E-05】仅"数据卷为空"时由 MySQL 初始化目录执行一次；
+      #   之后的增量脚本全部交给后端启动迁移（kb_schema_migration 版本表）补齐，
+      #   避免存量卷 schema 漂移。两条路径由 baseline-adopt 机制互斥，不会重复执行。
+      - ../backend/app-boot/src/main/resources/db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    restart: unless-stopped
+    networks: [kb-net]
+    labels:
+      com.kb.stack: "e05"
+      com.kb.role: "mysql"
+
+  # ---------------------------------------------------------------- Redis
+  redis:
+    image: redis:7.4-alpine
+    container_name: kb-stack-redis
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - volatile-lru
+      - --requirepass
+      - ${REDIS_PASSWORD}
+    environment:
+      # redis-cli 会优先读取 REDISCLI_AUTH，健康检查因此不必把密码写在命令行上
+      # （写在命令行会出现在容器进程列表与日志里）
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    ports:
+      - "${KB_REDIS_HOST_PORT:-16391}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+    restart: unless-stopped
+    networks: [kb-net]
+    labels:
+      com.kb.stack: "e05"
+      com.kb.role: "redis"
+
+  # ---------------------------------------------------------------- Milvus
+  milvus:
+    image: milvusdb/milvus:v2.5.4
+    container_name: kb-stack-milvus
+    command: ["milvus", "run", "standalone"]
+    environment:
+      # 嵌入式 etcd + 本地存储：单容器即可跑，少两个组件就少两处可能出问题的环节
+      ETCD_USE_EMBED: "true"
+      ETCD_DATA_DIR: /var/lib/milvus/etcd
+      ETCD_CONFIG_PATH: /milvus/configs/advanced/etcd.yaml
+      COMMON_STORAGETYPE: local
+      LOCALSTORAGE_PATH: /var/lib/milvus/data
+    ports:
+      - "${KB_MILVUS_HOST_PORT:-19543}:19530"
+    volumes:
+      - milvus-data:/var/lib/milvus
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+    restart: unless-stopped
+    networks: [kb-net]
+    labels:
+      com.kb.stack: "e05"
+      com.kb.role: "milvus"
+
+  # ---------------------------------------------------------------- MinIO
+  minio:
+    # ★ 必须用社区版（minio/minio）；aistor 新版未授权时会拒绝所有 S3 操作
+    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    container_name: kb-stack-minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      TZ: Asia/Shanghai
+    ports:
+      - "${KB_MINIO_HOST_PORT:-19013}:9000"
+      - "${KB_MINIO_CONSOLE_HOST_PORT:-19014}:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      # 优先用镜像自带的 mc；没有则退回 curl，避免健康检查本身成为故障点
+      test: ["CMD-SHELL", "mc ready local >/dev/null 2>&1 || curl -fs http://localhost:9000/minio/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    restart: unless-stopped
+    networks: [kb-net]
+    labels:
+      com.kb.stack: "e05"
+      com.kb.role: "minio"
+
+  # ---------------------------------------------------------------- 后端
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    image: kb-backend:1.0.0
+    container_name: kb-stack-backend
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      TZ: Asia/Shanghai
+      # 数据库
+      KB_DB_HOST: mysql
+      KB_DB_PORT: "3306"
+      KB_DB_NAME: ${KB_DB_NAME}
+      SPRING_DATASOURCE_USERNAME: ${KB_DB_USERNAME}
+      SPRING_DATASOURCE_PASSWORD: ${KB_DB_PASSWORD}
+      # 向量库
+      KB_MILVUS_HOST: milvus
+      KB_MILVUS_PORT: "19530"
+      # 对象存储
+      KB_MINIO_ENDPOINT: http://minio:9000
+      KB_MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
+      KB_MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      KB_MINIO_BUCKET: ${KB_MINIO_BUCKET}
+      # 会话 / 缓存 / 限流
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: "6379"
+      SPRING_DATA_REDIS_PASSWORD: ${REDIS_PASSWORD}
+      # Embedding：默认 hashing（离线可用）；接真实语义向量时在 .env 里配 dashscope 与密钥
+      KB_EMBEDDING_PROVIDER: ${KB_EMBEDDING_PROVIDER}
+      KB_EMBEDDING_API_KEY: ${KB_EMBEDDING_API_KEY}
+      # Agent：默认 local（离线模拟）；llm 模式需要密钥
+      KB_AGENT_MODE: ${KB_AGENT_MODE}
+      KB_AGENT_API_KEY: ${KB_AGENT_API_KEY}
+      # 【E-05】启动时执行版本化迁移（kb_schema_migration），补齐存量卷缺失的表与字段
+      APP_MIGRATION_ENABLED: ${APP_MIGRATION_ENABLED:-true}
+      # 【E-05】运行态连接池（IT 在宿主机跑时由 pom 的 systemPropertyVariables 控制，互不影响）
+      KB_DB_POOL_MIN: ${KB_DB_POOL_MIN:-5}
+      KB_DB_POOL_MAX: ${KB_DB_POOL_MAX:-20}
+      APP_MIGRATION_FAIL_ON_ERROR: "true"
+      # 【E-06】启动前置健康预检（Spring 宽松绑定：health-check -> healthcheck）
+      #   enabled=true：启动前探测中间件，强依赖（mysql）失败即终止；
+      #   弱依赖（redis/milvus/minio）按 strategy 处理，默认 SKIP 继续启动。
+      #   nacos 在基础编排中**关闭**（无 nacos 容器），需要时用
+      #   `-f deploy/docker-compose.nacos.yml --profile nacos` 并置 ENABLED=true。
+      APP_ENV_HEALTHCHECK_ENABLED: ${APP_ENV_HEALTHCHECK_ENABLED:-true}
+      APP_ENV_HEALTHCHECK_STRATEGY: ${APP_ENV_HEALTHCHECK_STRATEGY:-SKIP}
+      APP_ENV_HEALTHCHECK_CONNECTTIMEOUTMS: ${APP_ENV_HEALTHCHECK_CONNECTTIMEOUTMS:-3000}
+      APP_ENV_HEALTHCHECK_RETRYCOUNT: ${APP_ENV_HEALTHCHECK_RETRYCOUNT:-2}
+      APP_ENV_HEALTHCHECK_COMPONENTS_NACOS_ENABLED: ${APP_ENV_HEALTHCHECK_COMPONENTS_NACOS_ENABLED:-false}
+    ports:
+      # 暴露后端便于直接调 Swagger 与排查；生产可去掉，只留 Nginx 入口
+      - "${BACKEND_PORT}:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      milvus:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [kb-net]
+    labels:
+      com.kb.stack: "e05"
+      com.kb.role: "backend"
+    # 后端健康检查：迁移失败会直接退出，这里同时暴露"迁移是否成功"的可观测点
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1:8080/api/health/ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+
+  # ---------------------------------------------------------------- 前端
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    image: kb-frontend:1.0.0
+    container_name: kb-stack-frontend
+    ports:
+      - "${FRONTEND_PORT}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [kb-net]
+    labels:
+      com.kb.stack: "e05"
+      com.kb.role: "frontend"
+
+networks:
+  kb-net:
+    name: kb-net
+
+volumes:
+  # 【E-05】deploy-down.ps1 -PurgeVolume 会 docker compose down --volumes 一并删除
+  mysql-data:
+    labels:
+      com.kb.stack: "e05"
+    name: kb-mysql-data
+  redis-data:
+    labels:
+      com.kb.stack: "e05"
+    name: kb-redis-stack-data
+  milvus-data:
+    labels:
+      com.kb.stack: "e05"
+    name: kb-milvus-stack-data
+  minio-data:
+    labels:
+      com.kb.stack: "e05"
+    name: kb-minio-data

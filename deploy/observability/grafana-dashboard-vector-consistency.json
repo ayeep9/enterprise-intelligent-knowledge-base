@@ -1,0 +1,264 @@
+{
+  "__inputs": [],
+  "__requires": [],
+  "title": "KB 向量一致性（P2-01/P2-02）",
+  "uid": "kb-vector-consistency",
+  "tags": ["kb", "vector", "p2"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "editable": true,
+  "time": { "from": "now-6h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "label": "数据源",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0,
+        "refresh": 1
+      }
+    ]
+  },
+  "annotations": { "list": [] },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "待重试死信数量（vector_dl_pending_gauge）",
+      "description": "Gauge 由 VectorDeleteRetryService 每 30s 刷新（读缓存，不在抓取路径查库）。超过 10 条持续 2 分钟触发 VectorDeadLetterPendingHigh 告警。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "vector_dl_pending_gauge",
+          "legendFormat": "待重试死信"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 5 },
+              { "color": "red", "value": 10 }
+            ]
+          },
+          "custom": { "lineWidth": 2, "fillOpacity": 10, "showPoints": "never" }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" },
+        "tooltip": { "mode": "single", "sort": "none" }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "死信归档数量（1 小时，vector_dl_retry_total{result=\"archive\"}）",
+      "description": "超过最大重试次数被归档的死信数量。>0 表示有向量需要人工核查（对应 P2-02 文档的运维口径）。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(vector_dl_retry_total{result=\"archive\"}[1h]))",
+          "legendFormat": "归档数"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value" }
+    },
+    {
+      "id": 3,
+      "type": "gauge",
+      "title": "向量删除成功率",
+      "description": "success / (所有 result) —— 低于 90% 持续 1 分钟触发 VectorDeleteSuccessRateLow 告警。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * sum(rate(vector_delete_total{result=\"success\"}[5m])) / clamp_min(sum(rate(vector_delete_total[5m])), 0.0001)",
+          "legendFormat": "成功率"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 90 },
+              { "color": "green", "value": 99 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "showThresholdLabels": false }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "GC 运行统计（vector_gc_run_total{lock}）",
+      "description": "acquired=本轮真正清扫；failed=未取得分布式锁（其它实例在扫或 Redis 不可用）本轮跳过。failed 持续偏高说明单实例任务被多实例抢占或 Redis 抖动。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (lock) (increase(vector_gc_run_total[5m]))",
+          "legendFormat": "{{lock}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "lineWidth": 2, "fillOpacity": 10, "showPoints": "never", "stacking": { "mode": "normal" } }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "GC 清理切片数 / 异常数",
+      "description": "清理切片（5 分钟增量）与 GC 异常累计。异常计数连续 3 次增长会触发 VectorGcRepeatedlyFailing。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(vector_gc_clean_chunk_total[5m]))",
+          "legendFormat": "清理切片数"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(vector_gc_exception_total[5m]))",
+          "legendFormat": "GC 异常数"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": { "lineWidth": 2, "fillOpacity": 10, "showPoints": "never" }
+        },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "死信补偿结果分布（vector_dl_retry_total{result}）",
+      "description": "success=补偿成功；fail=本轮失败将退避重试；archive=超限归档（需人工核查）。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result) (increase(vector_dl_retry_total[5m]))",
+          "legendFormat": "{{result}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "min": 0, "custom": { "lineWidth": 2, "fillOpacity": 10, "showPoints": "never" } },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "archive" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }]
+          }
+        ]
+      },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "执行耗时（Timer，秒）",
+      "description": "vector_gc_duration_seconds：均值=rate(sum)/rate(count)，另附 max。删除重试耗时同法（vector_delete_retry_duration_seconds）。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(vector_gc_duration_seconds_sum[5m]) / clamp_min(rate(vector_gc_duration_seconds_count[5m]), 0.0001)",
+          "legendFormat": "GC 平均耗时"
+        },
+        {
+          "refId": "B",
+          "expr": "vector_gc_duration_seconds_max",
+          "legendFormat": "GC 最长耗时"
+        },
+        {
+          "refId": "C",
+          "expr": "rate(vector_delete_retry_duration_seconds_sum[5m]) / clamp_min(rate(vector_delete_retry_duration_seconds_count[5m]), 0.0001)",
+          "legendFormat": "删除平均耗时"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "s", "min": 0, "custom": { "lineWidth": 2, "fillOpacity": 0, "showPoints": "never" } },
+        "overrides": []
+      },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "向量删除结果分布（vector_delete_total{result}）",
+      "description": "success=删除成功（含短重试后成功）；short_retry_fail=本地短重试全部失败；enter_dl=失败已转存死信等待补偿。",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 24 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result) (increase(vector_delete_total[5m]))",
+          "legendFormat": "{{result}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "min": 0, "custom": { "lineWidth": 2, "fillOpacity": 10, "showPoints": "never" } },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "short_retry_fail" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "enter_dl" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }]
+          }
+        ]
+      },
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi" } }
+    }
+  ]
+}

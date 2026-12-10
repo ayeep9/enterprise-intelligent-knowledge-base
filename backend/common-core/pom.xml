@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.enterprise</groupId>
+        <artifactId>kb-backend-parent</artifactId>
+        <version>1.0.0-SNAPSHOT</version>
+    </parent>
+    <artifactId>kb-common-core</artifactId>
+    <name>kb-common-core</name>
+    <dependencies>
+
+        <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>
+        <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-validation</artifactId></dependency>
+        <!-- 分页契约（IPage）与实体注解：导出/接口层共用，版本由父 pom 锁定 -->
+        <dependency><groupId>com.baomidou</groupId><artifactId>mybatis-plus-core</artifactId></dependency>
+        <dependency><groupId>com.baomidou</groupId><artifactId>mybatis-plus-annotation</artifactId></dependency>
+        <!-- 追踪桥（Span/Tracer API）：桥接实现由 base-observability 装配 -->
+        <dependency><groupId>io.micrometer</groupId><artifactId>micrometer-tracing</artifactId></dependency>
+        <!-- @RefreshScope：Nacos 关闭时同样生效（本地 YAML 热刷新语义不变） -->
+        <dependency><groupId>org.springframework.cloud</groupId><artifactId>spring-cloud-context</artifactId></dependency>
+        <dependency><groupId>org.springdoc</groupId><artifactId>springdoc-openapi-starter-webmvc-ui</artifactId></dependency>
+        <dependency><groupId>org.projectlombok</groupId><artifactId>lombok</artifactId><optional>true</optional></dependency>
+    </dependencies>
+</project>

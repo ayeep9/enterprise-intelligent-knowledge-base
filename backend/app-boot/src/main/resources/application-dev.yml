@@ -1,0 +1,534 @@
+# ===================================================================
+# 开发环境配置
+# 敏感凭据（数据库账号密码）不写在此文件，统一放在 application-local.yml（不入库）
+# ===================================================================
+spring:
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${KB_DB_HOST:localhost}:${KB_DB_PORT:3306}/${KB_DB_NAME:kb_db}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true
+    hikari:
+      pool-name: KbHikariPool
+      minimum-idle: 5
+      maximum-pool-size: 20
+      connection-timeout: 30000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+
+  # 【P3-18】Nacos 配置中心：只承载"重排策略"这类运行期可调的运维参数。
+  #   优先级：Nacos 推送值 > 本文件默认值（本地 yml 始终是兜底真值）。
+  #   optional: 前缀 = Nacos 不可达时只告警、不阻断启动（本地配置继续生效）。
+  config:
+    import: optional:nacos:${KB_RAG_NACOS_DATA_ID:kb-rag-rerank.yml},optional:nacos:${KB_RAG_NACOS_ROUTE_DATA_ID:kb-rag-route.yml},optional:nacos:${KB_RAG_NACOS_CACHE_DATA_ID:kb-rag-cache.yml},optional:nacos:${KB_RAG_NACOS_REDIS_GLOBAL_DATA_ID:kb-rag-redis-global.yml},optional:nacos:${KB_RAG_NACOS_REDIS_BATCH_DATA_ID:kb-rag-redis-batch.yml},optional:nacos:${KB_RAG_NACOS_REDIS_WRITE_DATA_ID:kb-rag-redis-write.yml},optional:nacos:${KB_RAG_NACOS_REDIS_BATCH_CIRCUIT_DATA_ID:kb-rag-redis-batch-circuit.yml},optional:nacos:${KB_RAG_NACOS_BATCH_FALLBACK_PARALLEL_DATA_ID:kb-rag-batch-fallback-parallel.yml},optional:nacos:${KB_RAG_NACOS_L2_WRITE_BATCH_DATA_ID:kb-rag-l2-write-batch.yml},optional:nacos:${KB_RAG_NACOS_CACHE_READ_REPAIR_DATA_ID:kb-rag-cache-read-repair.yml},optional:nacos:${KB_RAG_NACOS_CACHE_PUBSUB_DATA_ID:kb-rag-cache-pubsub.yml},optional:nacos:${KB_RAG_NACOS_CACHE_KB_INDEX_DATA_ID:kb-rag-cache-kb-index.yml},optional:nacos:${KB_RAG_NACOS_CACHE_WARMUP_DATA_ID:kb-rag-cache-warmup.yml},optional:nacos:${KB_RAG_NACOS_CACHE_WARMUP_CLUSTER_DATA_ID:kb-rag-cache-warmup-cluster.yml},optional:nacos:${KB_RAG_NACOS_DOC_DATA_ID:kb-rag-doc.yml},optional:nacos:${KB_RAG_NACOS_TRACING_DATA_ID:kb-rag-tracing.yml}
+  cloud:
+    nacos:
+      config:
+        # Nacos 服务地址（dev 默认本机 8848；隔离环境由 .env 透传独立实例）
+        server-addr: ${KB_RAG_NACOS_SERVER_ADDR:127.0.0.1:8848}
+        # 命名空间：空=public；隔离环境建议用独立 namespace 与其它业务隔离
+        namespace: ${KB_RAG_NACOS_NAMESPACE:}
+        # 分组
+        group: ${KB_RAG_NACOS_GROUP:DEFAULT_GROUP}
+        # 认证（Nacos 开启鉴权时才需要）
+        username: ${KB_RAG_NACOS_USERNAME:}
+        password: ${KB_RAG_NACOS_PASSWORD:}
+        # 配置格式与刷新开关
+        file-extension: yml
+        refresh-enabled: true
+        # 【E-05】fail-fast / import-check / compatibility-verifier 三项启动期校验
+        #   已统一收敛到 application.yml，本 profile 不再重复声明，避免三套配置漂移。
+
+
+# 开发期允许任意来源跨域；生产默认禁止（见 application.yml 的 kb.cors）
+kb:
+  cors:
+    allowed-origin-patterns: "*"
+
+  # 【P3-14】检索链路分段埋点与慢查询统计（与 application-isolated.yml 同口径；
+  #   只打点/日志/内存统计：不接告警、不限流降级、不建表）
+  rag:
+    # 【E-03】接口文档（Nacos 可热刷新）：生产建议 enabled=false，避免暴露接口清单
+    doc:
+      enabled: true
+      require-auth: true
+
+    slow:
+      # 总开关：关闭后不判定、不打点、不输出结构化日志（检索行为完全不变）
+      enabled: true
+      # 全局慢查询阈值（毫秒）：总耗时严格大于该值判定为慢查询（单库可用 Redis 覆盖）
+      threshold-ms: 1000
+      # 慢查询统计接口默认 TopN
+      top-n: 10
+      # 结构化日志中 query 最大保留长度（超出截断，不打印完整长明文）
+      query-max-length: 200
+      # 是否输出结构化 JSON 日志（慢查询 INFO，其余 DEBUG）
+      log-enabled: true
+
+    # 【P3-15】检索历史导出（临时文件独立桶；不建表，元信息走 Redis）
+    #   与 application-isolated.yml 的差异只在 bucket：两套环境桶名不同，
+    #   即便误把 dev 的 MinIO 指到隔离实例，也不会互相覆盖导出文件。
+    export:
+      # 总开关：关闭后分页接口仍可用，导出/下载接口直接返回"导出功能未启用"
+      enabled: true
+      # 单次导出行数上限（超出直接报错，不静默截断）
+      max-rows: 1000
+      # 导出专用桶（与文档桶 kb-documents 物理隔离，便于单独做生命周期清理）
+      bucket: kb-rag-export
+      # 临时文件保留小时数（到期由定时任务删除）
+      retention-hours: 72
+      # 过期清理 cron（每天 17 分执行；默认每小时一轮，密集到 17 分只是为了错开其它任务）
+      clean-cron: "0 17 * * * ?"
+      # 单轮最多删除的对象数
+      clean-batch-size: 500
+      # 单次查询/导出的最大时间跨度（天，含首尾）
+      max-range-days: 90
+      # 未指定时间范围时的默认跨度（天，含今天）
+      default-range-days: 7
+      # 导出 CSV 中 query 的最大保留长度（超出截断）
+      query-max-length: 200
+      # 导出文件名里 trace 前缀的长度
+      file-name-trace-length: 12
+
+    # 【P3-16】混合检索（向量 + MySQL 全文 BM25 + RRF 融合）
+    #   默认关闭且模式为纯向量：升级后检索效果与 P3-15 完全一致。
+    hybrid:
+      # 总开关：false 时忽略 mode，恒走纯向量
+      enabled: false
+      # 期望模式：vector_only | bm25_only | hybrid（实际生效模式还受两路开关约束）
+      mode: vector_only
+      # 向量一路开关（Milvus）
+      vector-enabled: true
+      # BM25 一路开关（MySQL 全文索引）
+      bm25-enabled: true
+      # RRF 融合权重（非正数按 1.0 处理）
+      vector-weight: 1.0
+      bm25-weight: 1.0
+      # RRF 平滑常数 k
+      rrf-k: 60
+      # 并行召回超时（毫秒）：任一路超时即降级为另一路结果
+      timeout-ms: 800
+      # BM25 参与召回的最小查询长度（过短查询全文索引区分度极低）
+      bm25-min-query-length: 2
+      # BM25 候选倍数与候选上限
+      bm25-candidate-multiplier: 3
+      bm25-max-candidates: 60
+      # 文档级去重：true=同一文档只保留最高分切片（保证多样性）
+      # 注意：库内只有少量文档（甚至单文档）时建议关闭，否则结果会被压成 1~2 条
+      doc-dedup: true
+
+    # 【P3-17】多策略检索重排（作用于 P3-16 的 RRF 融合结果）
+    #   默认关闭且策略为 none：升级后检索效果与 P3-16 完全一致。
+    #   与 P3-03 的 kb.rag.rerank.* 区分：后者是"库级可配的模型重排"（P3-03 既有能力，不改动）；
+    #   本节点是"全局策略选择"，模型重排复用 kb.rag.rerank.endpoint/model/api-key。
+    rerank-strategy:
+      # 总开关：false 时任何策略都不执行（等价 strategy=none，且不产生任何重排指标）
+      enabled: false
+      # 策略：none（关闭重排）| score_weight（分数加权）| model_rerank（模型重排）
+      # 非法值自动降级为 none
+      strategy: none
+      # 模型重排独立超时（毫秒）：超时立即降级，不阻塞检索线程
+      model-timeout-ms: 1500
+      # 分数加权模式的三路权重（负值按 0 处理；三路全 0 视为配置错误，降级为融合顺序）
+      vector-weight: 0.5
+      keyword-weight: 0.3
+      rrf-weight: 0.2
+      # 送入重排的最大候选数（防大 topK 场景把堆打满）
+      max-rerank-top-n: 20
+      # 模型重排单批文本对数量（批量过大易触发服务端限流）
+      model-batch-size: 16
+
+    # 【P3-19】知识库优先级路由：默认 PARALLEL，行为与 P3-07 完全一致（不改变任何存量检索路径）。
+    #   只有显式切成 priority_sequence 时，才按 priority-kb-order 顺序逐个库检索、命中足量即截断。
+    #   优先级：环境变量 > Nacos（kb-rag-route.yml）> 本文件默认值。
+    route:
+      # 路由模式：parallel（并行，默认兼容 P3-07）| priority_sequence（优先级串行路由）
+      # 非法值按 parallel 处理（校验器会拒绝热刷新，启动期非法则回落默认）
+      mode: parallel
+      # 优先级序列：数字越小越优先（按列表顺序，不是按 kbId 大小）；串行模式下必填
+      # 例：priority-kb-order: [1001, 1002, 1003]
+      priority-kb-order: []
+      # 累计召回达到该条数即停止向后遍历（默认 1：第一个有结果的库就够了）
+      min-valid-chunk-count: 1
+      # 单库检索超时（毫秒）：超时视为该库不可用，自动降级到下一个优先级
+      route-per-kb-timeout-ms: 800
+      # 单次检索最多遍历多少个库（防止配置过长导致 P99 拉长）
+      max-route-depth: 3
+      # 是否允许降级穿透：true=高优库失败继续查低优库；false=遇到首个失败库即停止
+      allow-degrade-penetration: true
+
+    # 【P3-20】分层检索缓存（Caffeine 本地一级 + Redis 二级）
+    #   与 P3-02 的 kb.rag.cache.* 的关系：
+    #     kb.rag.cache.enabled 仍是总开关（关闭=整条缓存链路旁路）；
+    #     本节点只决定"怎么分层"（单层/分层、本地容量与 TTL、预热、排除规则、失效策略）。
+    #   优先级：环境变量 > Nacos（kb-rag-cache.yml）> 本文件默认值。
+    #   注意：隔离栈的 .env 里 KB_RAG_CACHE_LAYER_* 全部注释掉了，否则会挡掉 Nacos 热更新。
+    cache:
+      layer:
+        # 分层缓存开关：false=完全按 P3-02 单层（仅 Redis）行为
+        enable: true
+        # 分层模式：single（仅 Redis）| multi（Caffeine 本地 + Redis）；非法值按 single 处理
+        layer: multi
+        # 本地一级缓存最大条目（超出按 Caffeine W-TinyLFU 淘汰）
+        local-max-size: 1000
+        # 本地一级缓存 TTL（毫秒）：短 TTL 让"第二级写穿"的结果尽快可见，又不至于每次都打 Redis
+        local-ttl-ms: 60000
+        # Redis 二级缓存 TTL（毫秒）
+        redis-ttl-ms: 3600000
+        # Redis 二级缓存 key 前缀（与 kb.rag.cache.key-prefix 独立，避免与 P3-02 存量数据混淆）
+        redis-prefix: kb:rag:cache:layer
+        # 是否允许缓存预热（预热接口/启动预热受此开关约束）
+        warmup-enable: false
+        # 预热批量大小（每批提交的查询条数，同时作为限速粒度）
+        warmup-batch-size: 20
+        # 失效策略：ttl（仅 TTL）| manual（仅主动失效接口）| on-kb-update（库内容变更主动失效 + TTL 兜底）
+        invalidate-strategy: ttl
+        # 命中惩罚系数：看板折算命中收益用（1.0=不惩罚）
+        hit-penalty: 1.0
+        # 结果分数低于该值时不写入缓存（0=不启用）
+        cache-exclude-score: 0.0
+        # 处于这些知识库范围内的检索结果不写入缓存（实时性要求高的库）
+        cache-exclude-kb-ids: []
+        # 【P3-21】防击穿总开关：false=完全按 P3-20 行为（无 single-flight、无布隆预过滤）
+        enable-cache-protect: true
+        # single-flight 最长等待（毫秒）：超时即放行回源，避免慢请求把并发等待者一起拖死
+        single-flight-max-wait-ms: 150
+        # 同一 key 最多允许的等待者数量：超限直接放行（拒绝排队），保护线程与内存
+        single-flight-max-concurrent: 8
+        # 布隆预过滤开关：仅拦截"一定不存在"的 query，命中"可能存在"照常走 L1/L2
+        bloom-enable: true
+        # 布隆预估插入量（按历史成功 query 规模设置，过小会抬高误判率）
+        bloom-expected-insertions: 100000
+        # 布隆误判率（0~1 开区间）：越小越省 Redis 往返，但布隆位图越大
+        bloom-fpp: 0.01
+        # 布隆重建 cron（默认每天凌晨 2 点）：支持 Nacos 热改，每 30s 扫描一次是否到点
+        bloom-rebuild-cron: 0 0 2 * * ?
+        # 参与布隆预过滤的知识库范围（空=不启用；只有落在白名单内的检索才做跳读判断）
+        bloom-kb-white-list: []
+        # ---- Redis 依赖熔断（P3-22）----
+        # 熔断总开关：关闭后 Redis 调用不再统计失败、不再拒绝，等价 P3-21 行为
+        redis-circuit-enable: true
+        # 连续失败阈值：达到后进入 OPEN，直接跳过 Redis（只统计 L2 的异常与超时）
+        failure-threshold: 5
+        # OPEN 等待时长（毫秒）：到期后进入 HALF_OPEN，放少量试探请求
+        reset-wait-ms: 10000
+        # 单次 Redis 操作超时（毫秒）：超时立即放弃并按未命中/未写入降级
+        slow-timeout-ms: 200
+        # 半开阶段放行的试探请求数：全部成功才恢复 CLOSED，任一失败立即重新 OPEN
+        half-open-test-count: 2
+    # 【P3-23】全链路 Redis 依赖「统一超时」：只约束非缓存链路的 Redis 操作
+    # 说明：缓存链路（P3-20 分层缓存）自己用上面的 slow-timeout-ms，优先级高于本组配置
+    redis:
+      global:
+        # 全局超时总开关：false=完全退回改造前行为（只有 Lettuce 自身 timeout 兜底）
+        enable-global-timeout: true
+        # 单次 Redis 操作默认超时（毫秒）：超时立即快速降级，不再叠加成长尾
+        default-op-timeout-ms: 300
+        # 超时告警阈值（毫秒）：超过即打 WARN，用于定位"哪段代码慢"
+        log-warn-threshold-ms: 150
+        # 超时白名单（key 前缀）：长轮询/持久任务/大 key 扫描等不希望被超时打断的 key
+        timeout-exclude-keys: []
+
+      # 【P3-24】请求级批量 pipeline：把同一请求内对 6 类库级配置的串行读取合并成一次 MGET
+      # 说明：与上面的 global 超时正交——批量决定"合并几次往返"，超时决定"单次最多等多久"
+      batch:
+        # 批量总开关：false=完全退回 P3-23 行为（每次读取各自往返，各自超时）
+        enable-batch-pipeline: true
+        # 合并阈值：本次可预取的 key 少于此值时不合并（1~2 次往返的合并收益抵不过复杂度）
+        batch-threshold: 3
+        # 单次合并上限：防止一次 MGET 过大（key 数 = 前缀数 × 有效库数）
+        max-batch-size: 20
+        # 合并窗口（纳秒）：预取后用于聚合的窗口，超时即按已入队命令刷出
+        batch-wait-nanos: 10000
+        # 排除前缀：命中这些前缀的 key 不参与批量（长任务/锁/持久键）
+        pipeline-exclude-keys: []
+
+      # 【P3-25】请求级写 pipeline：把同一请求内的零散小值写（留痕/日志/计数）攒批提交
+      # 说明：与上面的 batch（读预取）完全独立，可单独开关；任一侧关闭不影响另一侧
+      write:
+        # 写批量总开关：false=完全退回 P3-24 行为（每次写各自单条提交、各自超时）
+        enable-write-pipeline: true
+        # 自动刷写阈值：队列攒够这么多条立即提交一次（1~500）
+        write-batch-threshold: 2
+        # 单批上限：队列继续增长时达到该值强制提前提交（1~1000，且必须 >= 阈值）
+        max-write-batch-size: 15
+        # 刷写等待预算（纳秒）：与全局超时协同，当前版本作为预留预算
+        write-flush-delay-nanos: 50000
+        # 排除前缀：命中即退回单条写。默认排除分层缓存——缓存写入必须立即可见，
+        # 延迟到请求结束提交会让同一请求内的"写后读"拿到旧值
+        write-exclude-keys:
+          - kb:rag:cache
+      # 【P3-26】读写批量 pipeline 与 Redis 熔断器的联动：批量提交失败单独计数、单独熔断
+      # 说明：与 P3-22 单命令熔断完全隔离（两套滑动窗口互不污染）；批量熔断打开后
+      #       读写批量自动降级为逐条执行，单条依旧走 P3-22 的单命令熔断规则
+      batch-circuit:
+        # 联动总开关：false=批量提交完全不参与熔断，退回 P3-25 行为
+        enable-batch-circuit-link: true
+        # 窗口内批量失败达到该次数即打开批量熔断（1~100）
+        batch-fail-threshold: 3
+        # 失败统计滑动窗口（秒，1~600）
+        batch-window-seconds: 10
+        # 打开后等待多久进入半开试探（秒，1~3600）
+        batch-open-timeout-seconds: 30
+        # 半开放行的测试批次数（1~50，且必须 <= batch-fail-threshold）
+        batch-half-open-test-count: 2
+      # 【P3-27】批量熔断降级后的逐条提交：有界并发兜底（默认关闭 = 行为等价 P3-26）
+      # 说明：只在"批量熔断打开后的逐条降级分支"生效；正常批量通路、串行语义、两套熔断窗口完全不变；
+      #       线程池独立于 P3-23 的 rag-redis-timeout- 池与业务线程池，拒绝/耗尽时自动回退串行
+      batch-fallback-parallel:
+        # 总开关：false=保持 P3-26 的串行逐条降级
+        enable: false
+        # 核心线程数（1~64，且必须 <= max-pool-size）
+        core-pool-size: 4
+        # 最大线程数（1~128）
+        max-pool-size: 16
+        # 队列容量（0~10000；0 表示不排队，超出即拒绝并回退串行）
+        queue-capacity: 256
+        # 优雅关闭 / 等待批次结束的最长秒数（1~120）
+        await-termination-seconds: 5
+        # 并发硬上限（信号量，1~128，且必须 <= max-pool-size）——防止瞬间大量降级请求打满连接池
+        permit-max-concurrent: 8
+        # 是否给单条任务加截止时间（阈值复用 P3-23 的 default-op-timeout-ms）
+        wrap-task-timeout: true
+
+      l2-write-batch:
+        # 总开关：false=保持 P3-27 原有「熔断线程池 + 即时单条写」行为
+        enable: false
+        # 攒够多少条立即提交（1~500）
+        batch-max-size: 20
+        # 队首条目排队超过该毫秒数就提前刷出（0~60000，0 表示只按条数/请求结束刷出）
+        batch-flush-threshold-ms: 200
+        # 请求结束是否刷出剩余条目（false 时残留条目会被丢弃并告警）
+        flush-on-request-end: true
+
+      # 【P3-29】分层缓存读时被动修复：L1 命中但 L2 缺失/TTL 过期时，单向补写 L2（默认关闭 = 行为等价 P3-28）
+      # 说明：只从 L1 补写 L2，绝不反向覆盖 L1；修复写入复用 P3-28 的 L2 队列（进而复用 P3-26 熔断 / P3-27 并发兜底）；
+      #       开启后每次 L1 命中会多一次 HASKEY 探测（这是"确认 L2 是否真的没了"的必要开销）
+      cache-read-repair:
+        # 总开关：false=读链路与 P3-28 完全一致（不探测、不补写）
+        enable: false
+        # true=入队后随请求结束（或下面阈值）刷出；false=本请求内立刻刷出，便于验证"同步修复"
+        repair-async: true
+        # 单请求修复条数上限（1~200）：防止 Redis 抖动时一条查询连带刷出上百条补写
+        repair-batch-max: 8
+        # 首条修复等待超过该毫秒数就提前刷出（0~600000，0 表示只在请求结束时刷出）
+        repair-flush-threshold-ms: 300
+
+      # 【P3-30】跨实例 L1 失效广播（Redis Pub/Sub）：默认关闭 = 不建订阅连接、不广播、零额外开销
+      # 说明：只在本地失效完成后"通知一下别的实例"，不做 ACK / 不持久化 / 不保证送达；最终一致仍由 L1 TTL 兜底
+      cache-pubsub:
+        # 总开关：false=行为与 P3-29 完全一致
+        enable: false
+        # 广播通道名（各实例必须一致，否则收不到）
+        channel-name: kb:rag:cache:invalidate:broadcast
+        # true=不消费自己发出的消息（本地已经清过了，避免重复清理与无意义日志）
+        local-ignore-self: true
+        # 订阅监听线程数（1~16）：只做本地 L1 失效，线程数给小值即可
+        max-listener-thread: 4
+        # 消息解码耗时告警阈值（10~5000ms）：超过只告警，不丢消息
+        message-decode-timeout-ms: 200
+
+      # 【P3-31】L1 缓存知识库反向索引：按 kbId 精准失效本地 L1（默认关闭 = 行为等价 P3-30 的整实例清空）
+      # 说明：索引只在进程内存里维护 kbId -> key 映射，不持久化、不跨实例同步、丢失后随新查询自动重建；
+      #       索引只是"辅助查找结构"，key 是否真的存在仍以 L1 Caffeine 为准（僵尸条目会被清理任务摘掉）
+      cache-kb-index:
+        # 总开关：false=收到 KB_ID 广播仍按 P3-30 全实例清空（索引不初始化、不打点）
+        enable: false
+        # 单个知识库下的索引 key 上限（100~20000）：超限按最久未访问淘汰
+        index-max-entry-per-kb: 5000
+        # 全局索引 key 上限（1000~200000）：不能小于单库上限
+        index-total-max-size: 50000
+        # 后台僵尸清理探测周期（5000~300000ms）：内部按时间差判断，改值下一轮生效
+        index-cleanup-interval-ms: 30000
+
+      # 【P3-32】知识库高频样本 L1 异步预热：显式提交 kbId 后把历史高频 query 的结果预热进本地 L1
+      # 说明：只写本地 L1（不写 L2、不发失效广播），L1 TTL 取"配置 TTL × warmup-expire-ratio"，
+      #       避免预热数据长期占坑；开关关闭时线程池不初始化、无任何指标（零开销）
+      cache-warmup:
+        # 总开关：false=拒绝提交预热（reject-disabled），等价 P3-31 行为
+        enable: false
+        # 预热执行线程池核心/最大线程（core 1~8、max 2~16）：独立线程池，不占业务检索资源
+        warmup-core-pool-size: 2
+        warmup-max-pool-size: 4
+        # 预热任务队列长度（10~1000）：满了直接拒绝任务（不阻塞调用方）
+        warmup-queue-capacity: 200
+        # 单库预热样本上限（10~500）：取历史命中次数最高的前 N 条
+        per-kb-max-sample-count: 100
+        # 单次分片大小（5~50）：分片内并发执行、分片间串行，控制瞬时压力
+        per-task-batch-size: 20
+        # 单条预热查询超时（100~5000ms）：超时只记失败，不打断整批
+        per-query-timeout-ms: 1000
+        # 预热写入 L1 的 TTL 倍率（0.1~1.0）：预热缓存生命周期短于正常查询缓存
+        warmup-expire-ratio: 0.7
+        # 【P3-42】报表生命周期回收：独立于 P3-34 报表 TTL，负责"批量清掉已经不看的旧报表"
+        # 说明：不加 @Scheduled、不新增线程池，在列表查询入口按周期懒触发；关闭时零开销、Gauge 不注册
+        report:
+          purge:
+            # 自动回收开关：false=只有手工 ?action=purge 能清理（默认保守）
+            enabled: false
+            # 检查周期（分钟，1~1440）：同一实例两次自动回收的最小间隔
+            interval-minutes: 60
+            # 保留天数（1~90）：submitTime 早于 now-retain-days 的报表会被回收
+            retain-days: 7
+          # 【P3-44】对账巡检：只读，不删任何东西，输出"索引残留 / 孤立 Hash"清单
+          reconcile:
+            # 对账开关：false=接口直接返回禁用，Redis 一次都不扫
+            enabled: true
+            # 每批扫描条数（1~500），同时用作 SCAN COUNT 与 ZRANGE 页大小
+            scan-batch-size: 200
+            # 最多扫描轮次（1~20），触达即截断并标记 hitMaxScanRound
+            max-scan-round: 10
+
+      # 【P3-33】集群广播式预热调度：一次触发，向所有在线实例广播预热指令，各实例独立执行 P3-32 预热
+      # 说明：独立 Pub/Sub 信道与失效广播隔离；开关关闭时触发自动降级为本地单实例预热（等价 P3-32）
+      cache-warmup-cluster:
+        # 总开关：false=集群调度关闭，触发时降级本地预热
+        enable: false
+        # 独立 Pub/Sub 信道：与缓存失效广播（kb:rag:cache:invalidate:broadcast）完全隔离
+        channel-name: rag:cache:warmup:cluster:cmd
+        # 指令有效期（秒，5~3600）：过期指令直接丢弃，避免 Redis 堆积后补跑陈旧任务
+        msg-expire-sec: 60
+        # 本机分发并发上限（1~8）：同一实例同时最多跑几个预热任务
+        max-concurrent-dispatch: 2
+        # 是否允许触发者本机也执行预热：false=只广播、本机不跑（用于把预热集中到专用节点）
+        allow-self-execute: true
+        # 【P3-34】报表开关：true=各实例预热后把任务快照写入 Redis Hash，可跨实例汇总查询
+        report-enable: false
+        # 【P3-34】报表存活时间（秒，60~86400）：到期由 Redis 自动清理，不做持久化
+        report-ttl-sec: 3600
+        # 【P3-34】报表键前缀：结构 {prefix}:{cmdId}（Hash，field=instanceId）与 {prefix}:index:{kbId}（ZSet）
+        report-hash-prefix: kb:rag:warmup:report
+        # 【P3-34】单实例最多保留的错误摘要条数（1~20），防止报表体积膨胀
+        report-max-error-lines: 5
+        # 【P3-35】集群消费侧注入受限只读安全上下文（关闭时退回 P3-33 旧行为，v2 指令会因无身份鉴权失败）
+        security-enable: true
+        # 受限上下文只给这一个只读权限码，即使触发者是管理员也不会带上写权限
+        security-read-only-permission-code: kb:search
+        # 临时上下文存活时长（秒），超期只告警，不延长任何会话
+        security-context-ttl-sec: 120
+
+mybatis-plus:
+  configuration:
+    # 开发期打印 SQL，便于调试与学习；生产务必关闭，否则日志量爆炸
+    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+
+logging:
+  level:
+    root: info
+    com.enterprise.kb: debug
+    org.springframework.web: info
+    org.springframework.security: info
+# ------------------------------------------------------------------
+# 【P3-18】Actuator 端点：在健康检查/Prometheus 之外追加 rag 端点
+#   路径：GET /actuator/rag/rerank-config（只读，返回当前生效的重排配置快照）
+#   仍受 JWT 保护（SecurityConfig 只放行 health/prometheus），运维账号可访问。
+# ------------------------------------------------------------------
+management:
+  endpoints:
+    web:
+      exposure:
+        # 【E-07】dev 放开全部运维观测端点（含 env-precheck）；访问免鉴权，方便本机直接 curl
+        include: health,info,prometheus,env-precheck,rag,cache,redis,cache-pubsub,cache-kb-index,cache-warmup,cache-warmup-cluster,cache-warmup-report,cache-warmup-reconcile
+  endpoint:
+    health:
+      # dev 暴露组件明细，方便定位"哪个中间件没起"
+      show-details: always
+
+# ------------------------------------------------------------------
+# 【E-06】dev：默认关闭环境预检
+#   本机开发通常只启动 MySQL（Redis/Milvus/MinIO 按需），预检开启会让
+#   "没起 Redis 就起不来"，破坏原有开发习惯。需要体检时用
+#   --app.env.health-check.enabled=true 或环境变量临时打开。
+# ------------------------------------------------------------------
+app:
+  env:
+    health-check:
+      enabled: false
+
+# ------------------------------------------------------------------
+# 【E-07】dev：Actuator 免鉴权，本机 curl 直接可用
+#   注意：这只对"本机开发"成立；dev profile 若被部署到共享环境，
+#   必须改成 TOKEN（或直接用 isolated/docker profile）。
+# ------------------------------------------------------------------
+  actuator:
+    enabled: true
+    access-mode: OPEN
+    custom-endpoints-enabled: true
+    runtime-health-enabled: false
+
+
+# ------------------------------------------------------------------
+# 【E-13】dev：链路追踪示例（默认仍是关闭）
+#   本地想看到链路又不想刷屏时，用 RATIO + 0.2；zipkin 用 isolated 栈的
+#   --profile zipkin 起（127.0.0.1:19411），或直接留空不导出只看日志里的 traceId。
+# ------------------------------------------------------------------
+#app:
+#  base:
+#    tracing:
+#      enabled: true
+#      sampler-type: RATIO
+#      sample-ratio: 0.2
+#      auto-span-scheduler: false
+#      zipkin:
+#        enabled: true
+#        endpoint: http://127.0.0.1:19411/api/v2/spans
+
+# ----------------------------------------------------------------------
+# 【P4-01】混合检索示例（dev 默认保持关闭；要看双路召回时按下面取消注释）
+#
+# 提示：本组与 kb.rag.hybrid 同时存在时，本组优先。
+#       验证缓存行为时记得 kb.rag.cache.enabled=false（缓存 key 不含检索策略）。
+# ----------------------------------------------------------------------
+# app:
+#   rag:
+#     retrieval:
+#       enabled: true
+#       strategy: MIX
+#       fusion: RRF
+#       vector:
+#         enabled: true
+#         top-n: 20
+#         weight: 1.0
+#       bm25:
+#         enabled: true
+#         top-n: 20
+#         weight: 0.5
+#       rerank:
+#         top-k: 8
+#         threshold: 0.15
+
+# 【P4-02】Milvus 懒初始化重试（dev 本机，Milvus 常是"想用时才起"，重试放宽一些更省心）
+# kb:
+#   milvus:
+#     retry:
+#       max-attempts: 2
+#       backoff-ms: 300
+#       failure-cooldown-ms: 3000
+#
+# 【P4-02】缓存指纹开关（默认开；排查"切了策略还是老结果"时可临时关掉做对照实验）
+# app:
+#   rag:
+#     retrieval:
+#       cache:
+#         fingerprint-enabled: true
+
+# 【P4-03】检索历史异步落库兜底（开发环境样例：重试更密、批次更小，便于本地观察）
+# 取消注释即可覆盖 application.yml 的默认值；检索与问答主链路不受这些值影响。
+#app:
+#  rag:
+#    retrieval-history:
+#      enabled: true
+#      max-retries: 2
+#      retry-interval-ms: 10000
+#      retry-batch-size: 20
+#      dead-letter-threshold: 20
+#      # 【P4-05】死信保留天数（默认 7）：超过即自动标 DISCARDED，兜底用
+#      dead-letter-ttl-days: 7
+#      # 【P4-05】自动过期丢弃开关（默认 true）
+#      auto-discard-enabled: true
+#      # 【P4-06】丢弃前导出 CSV 兜底（默认 false；先给容器挂持久卷再打开，导出失败不阻断丢弃）
+#      auto-discard-export-before: false
+#      dead-letter-export-dir: data/outbox-backup
+#      # 【P4-07】死信 CSV 归档模式：local（默认，本地卷即归档）/ minio（上传对象存储）
+#      archive-mode: local
+#      # 仅在 archive-mode=minio 时生效：配了 endpoint 就建专用客户端；access-key/secret-key 为空回退 kb.storage.*
+#      # minio.endpoint: http://127.0.0.1:9000
+#      # minio.bucket: kb-dead-archive

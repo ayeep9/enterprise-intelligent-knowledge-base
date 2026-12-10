@@ -1,0 +1,1225 @@
+# ===================================================================
+# 企业智能知识库系统 - 主配置
+# 阶段1：零外部依赖，启动即可访问 /api/health/ping
+# ===================================================================
+server:
+  port: 8080
+  servlet:
+    encoding:
+      charset: UTF-8
+      force: true
+  # 优雅停机：等待正在处理的请求结束（文档解析等长任务由阶段4的异步线程处理）
+  shutdown: graceful
+
+spring:
+  application:
+    name: enterprise-knowledge-base
+  profiles:
+    active: dev
+  # 【E-05】Nacos 相关启动期校验统一收敛到主配置：
+  #   - import-check：未声明 spring.config.import=nacos: 条目时不报错（docker 无 Nacos 场景）
+  #   - compatibility-verifier：Boot 3.5.x 与 Spring Cloud 2023.0.6 的版本校验器只认证 3.2/3.3，
+  #     本项目仅用 @RefreshScope 与 nacos-config，不关会直接启动失败
+  #   dev / isolated / docker 三套 profile 不再各自重复声明，避免某套漏配导致启动崩溃。
+  cloud:
+    nacos:
+      config:
+        fail-fast: false
+        # 【E-06】Nacos 地址只用于"启动前置健康预检"的就绪探测（docker profile 不 import Nacos 配置，
+        # 仅 -WithNacos 叠加编排时由 compose 注入 KB_RAG_NACOS_SERVER_ADDR 指向容器地址）。
+        # 留空表示未配置：预检器会把 nacos 判定为"地址未配置"并按强/弱依赖策略处理。
+        server-addr: ${KB_RAG_NACOS_SERVER_ADDR:}
+        import-check:
+          enabled: false
+    compatibility-verifier:
+      enabled: false
+  # 本地私有配置（数据库账号密码等），文件不入库；缺失时静默跳过，不影响启动
+  config:
+    import: optional:classpath:application-local.yml
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
+  jackson:
+    date-format: yyyy-MM-dd HH:mm:ss
+    time-zone: GMT+8
+    default-property-inclusion: non_null
+    deserialization:
+      # 未知字段不报错，便于前后端并行开发时字段增减
+      fail-on-unknown-properties: false
+  mvc:
+    problemdetails:
+      enabled: false
+  servlet:
+    multipart:
+      # 单次请求的上限，需 >= 一个分片的大小（默认分片 5MB）
+      max-file-size: 50MB
+      max-request-size: 60MB
+      # 超过该阈值写入磁盘临时文件，避免大文件占用堆内存
+      file-size-threshold: 2MB
+  # Redis（阶段8：会话持久化 / 检索结果缓存 / 接口限流计数 / 查询日志）
+  data:
+    redis:
+      host: 127.0.0.1
+      port: 6379
+      database: 0
+      # 本地开发容器未设密码；生产必须开启 requirepass 并通过环境变量注入
+      password: ${KB_REDIS_PASSWORD:}
+      # 超时压到 1 秒级：Redis 故障时宁可快速降级，也不要让每个请求都挂在这里
+      timeout: 1s
+      connect-timeout: 1s
+      lettuce:
+        shutdown-timeout: 200ms
+
+# ------------------------------------------------------------------
+# 项目自定义配置
+# ------------------------------------------------------------------
+kb:
+  app:
+    version: 1.0.0
+    stage: 阶段8-会话管理/Redis缓存/接口限流/全局异常完善
+  # JWT 配置：生产环境必须通过环境变量 KB_JWT_SECRET 注入独立密钥
+  jwt:
+    secret: ${KB_JWT_SECRET:change_me_jwt_secret_at_least_32_chars}
+    expire-minutes: 120
+    issuer: enterprise-knowledge-base
+    header: Authorization
+    prefix: "Bearer "
+  # 允许跨域的来源模式；为空表示全域禁止跨域（生产默认），由 Nginx 同源代理解决
+  cors:
+    allowed-origin-patterns: ""
+  # 文件上传策略（其余默认值见 UploadProperties：允许的扩展名白名单等）
+  upload:
+    # 单文件上限 500MB
+    max-file-size: 524288000
+    # 分片大小 5MB（S3 协议要求除最后一片外每片不小于 5MB）
+    default-chunk-size: 5242880
+    # 分片上传任务有效期 24 小时，过期后需重新发起
+    task-expire-hours: 24
+    # 预签名下载地址默认有效期 1 小时
+    presigned-expire-seconds: 3600
+  # 文本切片策略（阶段4）
+  chunk:
+    # 单个切片目标 token 数；越小越精准但上下文越碎，512 是 RAG 常用折中值
+    target-tokens: 512
+    # 相邻切片重叠 token 数，必须小于 target-tokens；用于避免关键句被切在边界上
+    overlap-tokens: 100
+    # 过滤无检索价值的碎片切片
+    min-content-chars: 2
+  # 文档解析线程池（阶段4）。解析属 CPU+IO 混合且单任务内存占用较高，故线程数不宜大
+  parse:
+    core-pool-size: 2
+    max-pool-size: 4
+    # 有界队列提供背压；队列满时按 AbortPolicy 拒绝并返回 30012，而不是阻塞 HTTP 线程
+    queue-capacity: 50
+    # 优雅停机时等待在途解析任务完成的秒数
+    await-termination-seconds: 30
+    # 崩溃恢复（阶段12）：看门狗补偿 + 重试预算 + 死信状态。
+    # 背景：解析是"异步任务 + 状态字段"，进程被强杀/OOM/依赖无响应时来不及回写状态，
+    # 文档会永久停在「解析中」（认领条件排除 PARSING，重试入口全部 30011）。
+    recovery:
+      # 是否启用看门狗；关闭后只剩人工重置可用
+      watchdog-enabled: true
+      # 卡死阈值（分钟）：状态为解析中且更新时间早于它的文档视为孤儿。
+      # 必须显著大于单个文档的正常解析耗时，否则会误杀较慢的正常任务
+      stuck-timeout-minutes: 10
+      # 最大解析尝试次数（含首次）；达到后进入死信，需人工「重置重试」归还预算
+      max-attempts: 3
+      # 看门狗扫描间隔（毫秒）；首次延迟同样取该值，避免应用刚启动就开扫
+      scan-interval-ms: 60000
+      # 单次扫描最多补偿的文档数，给补偿动作一个上限
+      scan-batch-size: 20
+      # 看门狗分布式锁持有时长（秒）：多实例同时只允许一个扫描，且持锁实例崩溃后锁自动过期
+      lock-ttl-seconds: 120
+    # 【P2-16】文档解析任务调度与失败重试（队列化 + 退避重试 + 死信隔离）。
+    # 与上面 kb.parse.recovery 的分工：本段负责任务态与队列（上传自动入队、超时判定、
+    # 退避重试、死信流转）；看门狗降级为兜底对账，只处理没有活跃任务记录的文档。
+    task:
+      # 总开关；关闭后解析回到旧链路（人工触发 + 看门狗兜底），且上传不再产生任务
+      enabled: true
+      # 消费线程数（同时执行的解析任务数）。解析属 CPU+IO 混合且单任务内存占用较高，不宜大
+      consumer-threads: 2
+      # 消费/执行线程池的有界队列容量：满了按 AbortPolicy 拒绝并退回延迟队列，绝不静默丢任务
+      queue-capacity: 200
+      # 最大重试次数（含首次执行）；入队时快照到任务行，改配置不影响存量任务
+      max-retry: 3
+      # 重试退避基数（秒）：第 n 次失败后延后 n × 基数 秒（与 P2-03 死信补偿一致）
+      retry-backoff-seconds: 30
+      # 单次执行超时（秒）：超过即判定"执行超时"，按可重试失败处理
+      execute-timeout-seconds: 300
+      # 派发间隔（毫秒），同时作为首次派发的初始延迟
+      dispatch-interval-ms: 5000
+      # 单轮从数据库/Redis 捞取并提交的任务数量上限
+      batch-size: 20
+      # Redis 任务锁过期时间（秒）：持锁实例崩溃后锁自动过期，不会被永久占用；
+      # 解析超时后刻意不主动释放锁，由该 TTL 挡住紧随其后的重试与残留线程
+      lock-ttl-seconds: 360
+  # 数据库写入相关配置（阶段11：R-22 死锁兜底 + R-33 批量 UPSERT 治本）
+  db:
+    # 批量写入（R-33）：切片落库由"逐条 INSERT"改为分批 UPSERT，
+    # 数据库往返次数从 N 次降到 ceil(N/chunk-size) 次，
+    # 事务持有 uk_chunk_doc_index 尾部间隙锁的时间同步缩短
+    batch:
+      # 每批切片条数；小于 1 按 1 处理（退化为逐条写入）。
+      # 不宜过大：单条 SQL 过大反而会让行锁影响范围在同一条语句里扩散
+      chunk-size: 50
+    # 死锁重试兜底（R-22）。只对 InnoDB 死锁（错误码 1213）生效，
+    # 锁等待超时 1205、唯一键冲突等一律不重试，避免把故障放大。
+    deadlock-retry:
+      # 总尝试次数含首次执行；1 表示不重试（退化为原始行为）
+      max-attempts: 3
+      # 指数退避：0.1s → 0.2s，上限 1s
+      initial-backoff-ms: 100
+      backoff-multiplier: 2.0
+      max-backoff-ms: 1000
+      # 重试耗尽后打印 InnoDB 死锁图（需要 PROCESS 权限；无权限时仅降级为告警）
+      report-inno-db-status: true
+      report-max-chars: 4000
+  # 【P2-30】对象存储统一配置（S3 通用抽象；业务代码只依赖 ObjectStorageClient）
+  #   type = minio（默认，兼容存量）/ seaweed（SeaweedFS S3 网关）/ oss（阿里云 OSS、腾讯 COS 等兼容 S3 的云存储）
+  #   切换存储 = 改这一行 + 提供对应实现类，业务代码零改动；
+  #   旧键 kb.minio.*（本地 application-local.yml 与部署环境变量 KB_MINIO_*）仍然生效：
+  #   只要本段未显式配置端点/密钥/桶，就自动回落到旧键，存量环境无需任何改动。
+  storage:
+    type: ${KB_STORAGE_TYPE:minio}
+    endpoint: ${KB_STORAGE_ENDPOINT:}
+    access-key: ${KB_STORAGE_ACCESS_KEY:}
+    secret-key: ${KB_STORAGE_SECRET_KEY:}
+    bucket: ${KB_STORAGE_BUCKET:kb-documents}
+    # 预签名地址默认有效期（秒），与历史行为保持一致（1 小时）
+    presign-expire-seconds: 3600
+
+  # 向量一致性（P2-01）：孤儿分片回收 + Milvus 删除失败补偿。
+  # MySQL 与 Milvus 是两套系统，删除只能两段式（事务提交 → 删向量），
+  # 因此必须用"死信补偿 + 定时巡检"把不一致收敛掉，而不是只记日志。
+  vector:
+    gc:
+      # 是否启用；关闭后删除失败仍会落死信，但不会自动重试与巡检
+      enabled: true
+      # 孤儿分片巡检间隔（毫秒）与首次延迟
+      scan-interval-ms: 300000
+      scan-initial-delay-ms: 90000
+      # 单轮巡检最多处理的切片数：给外部调用一个上限，避免一次扫描拖垮向量库
+      scan-batch-size: 200
+      # 巡检/补偿的分布式锁（多实例同时只允许一台真正执行，其余本轮跳过）
+      lock-key: kb:vector:gc:lock
+      lock-ttl-seconds: 120
+      # 单次删除的内部短时重试（吸收瞬时抖动，不落死信）
+      delete-attempts: 3
+      delete-retry-delay-ms: 200
+      # 死信补偿：间隔、批量、最大重试次数与退避基数（第 n 次失败后延后 n * 基数 秒）
+      retry-interval-ms: 120000
+      retry-initial-delay-ms: 60000
+      retry-batch-size: 50
+      max-retry: 5
+      retry-backoff-seconds: 60
+      retry-lock-key: kb:vector:retry:lock
+      # 【P6-04 任务 5.2】按知识库维度的补偿限流：接口限流只能防"某个人点得快"，
+      # 防不住"一个库几百条死信批量补偿"——单库打满 Milvus 会连带其它库超时。
+      # 配额次数（<=0 关闭按库限流，上限收敛 1000）
+      kb-compensation-limit: 5
+      # 配额窗口秒数（下限 1 秒）
+      kb-compensation-window-seconds: 60
+      # Redis 计数键前缀，实际键为 前缀:kbId
+      kb-compensation-limit-key-prefix: kb:vector:dl:kb-limit
+    # 【P2-29】死信批量操作接入统一异步任务中心（灰度开关，默认 false = 老 Redis 进度链路）
+    #   接入后自动获得：统一任务记录、进度页、失败/卡住告警，以及 P2-28 的 VECTOR_DL 资源鉴权；
+    #   回滚方式：把 use-async-task-center 改回 false 即回到老链路（底层死信处理逻辑两套完全一致）。
+    dl:
+      use-async-task-center: false
+      # 进度镜像轮询间隔（毫秒）：老任务每 10 条持久化一次快照 → 镜像进度天然为 10 条粒度
+      mirror-interval-ms: 300
+      # 镜像最长等待（毫秒）：超时把任务记录标记失败，避免老任务异常退出后一直停在 RUNNING
+      mirror-timeout-ms: 1800000
+  # 文档计数异步化（P2-07）：上传/删除只累加 Redis 计数，定时任务按差值落库，
+  # 避免每次上传都更新 kb_knowledge_base 主行造成热点行锁争抢（P2-06 压测结论）。
+  # 【P2-22】文档历史版本快照清理策略（P2-21 建立快照能力，本段控制其体积增长）
+  # 只清理 kb_doc_snapshot 行：不影响当前生效文档、不删切片、不删向量、不删 MinIO 原始文件
+  doc:
+    snapshot:
+      # 总开关：关闭后定时清理不执行、手动触发被拒绝
+      enabled: true
+      # 单个文档最多保留多少个历史快照，超出则自动删最早；每个文档最新的一条快照始终保留
+      max-count-per-doc: 10
+      # 快照保留天数，超过自动清理；每个文档最新的一条快照始终保留
+      retain-days: 90
+      # 凌晨 2 点定时清理（低峰期，早于计数巡检 03:00 与死信清理 03:30）
+      clean-cron: 0 0 2 * * ?
+      # 每批删除/扫描行数：分批执行避免长事务与锁表
+      batch-size: 200
+      # 清理锁有效期（毫秒）：Redis SET NX PX 实现多实例互斥，崩溃后自动过期
+      lock-ttl: 300000
+      # 批次之间 sleep（毫秒）：给数据库喘息时间
+      batch-sleep-ms: 50
+    # 【P2-24】文档快照导出（只读，用于归档 / 离线审计 / 备份）
+    export:
+      # 单个快照导出的正文上限；超出按 UTF-8 字符边界截断，并在 markdown 头部与末尾标注"已截断 + 原始体积"
+      max-snapshot-size: 5MB
+    # 【P2-25】文档快照版本对比（只读；段落级 diff）
+    compare:
+      # 参与 diff 的单侧最大字符数；超出按字符截断并返回 truncated=true，前端提示改用导出查看完整版本
+      max-length: 10000
+    # 【P6-02/D7】文档回收站保留策略
+    #   删除文档改为软删除：保留 MinIO 文件与 kb_chunk 切片，仅清理 Milvus 向量，恢复时可完整回填；
+    #   超过保留期的软删除文档由定时任务物理清理（文件 + 向量 + 切片 + 元数据）。
+    #   存量说明：P6-02 之前被物理删除的历史文档没有保留数据，无法通过回收站恢复。
+    recycle:
+      # 总开关：关闭后只停止定时物理清理，回收站查看/恢复不受影响
+      enabled: true
+      # 保留天数：软删除超过该天数的文档会被物理清理（默认 30 天）
+      retention-days: 30
+      # 物理清理定时（默认每天 04:30 低峰期，避开 02:00 快照清理 / 03:00 计数巡检 / 03:30 死信清理）
+      purge-cron: 0 30 4 * * ?
+      # 每批清理条数：分批删除避免长事务与锁表
+      purge-batch-size: 200
+      # 批次之间 sleep（毫秒）：给数据库与对象存储喘息时间
+      purge-batch-sleep-ms: 50
+  # 【P2-26】异步任务中心（任务记录持久化：批量恢复/批量删除等耗时操作的统一记录与观测）
+  async-task:
+    # 历史任务保留天数：超过后由定时清理删除记录（只删任务记录，不动业务数据）
+    expire-days: 30
+    # 过期清理定时表达式（默认每天 02:30，避开 02:00 的快照清理）
+    clean-cron: 0 30 2 * * ?
+    # 是否启用过期清理
+    clean-enabled: true
+    # 单批删除条数（分批避免长事务）
+    clean-batch-size: 500
+    # 清理锁有效期（毫秒）：Redis SET NX PX，多实例互斥
+    lock-ttl: 300000
+    # 【P2-27】任务失败/卡住告警
+    alert:
+      # 任务"疑似卡住"阈值（分钟）：状态仍为 RUNNING 且创建时间早于 now-阈值 的任务会告警（同一任务只提醒一次）
+      stuck-minutes: 60
+      # 卡住扫描定时（默认每 10 分钟）
+      stuck-cron: 0 */10 * * * ?
+      stuck-enabled: true
+      # 单次扫描最多处理多少个任务（防止一次发出大量消息）
+      stuck-scan-limit: 200
+  # 【P2-27】任务告警站内消息（只做站内通知，不接邮件/短信）
+  async-message:
+    # 消息保留天数，超过后由定时清理删除
+    expire-days: 90
+    # 过期清理定时（默认每天 03:00）
+    clean-cron: 0 0 3 * * ?
+    clean-enabled: true
+    clean-batch-size: 500
+    lock-ttl: 300000
+  # 【P2-29】向量死信批量操作是否接入统一异步任务中心（灰度开关，默认 false = 老 Redis 进度链路）
+  #   接入后自动获得：统一任务记录、进度页、失败/卡住告警，以及 P2-28 的 VECTOR_DL 资源鉴权；
+  #   回滚方式：把 use-async-task-center 改回 false 即回到老链路（底层死信处理逻辑两套完全一致）。
+  #   注意：本段必须与既有 kb.vector.gc 合并书写（YAML 不允许重复的 vector 键）。
+  doc-count:
+    # 是否启用增量同步；关闭后 Redis 仍累加但不落库（便于故障排查）
+    sync-enabled: true
+    # 同步间隔与首次延迟（毫秒）
+    sync-interval-ms: 60000
+    sync-initial-delay-ms: 30000
+    # 同步锁有效期（秒）与单轮最多同步的知识库数
+    lock-ttl-seconds: 60
+    batch-size: 500
+    # 启动时一次性校准：把数据库当前 doc_count 初始化到 Redis（幂等，仅补缺失键）
+    calibrate-on-startup: true
+  # Embedding 配置（阶段5）
+  embedding:
+    # hashing = 本地确定性哈希向量，无需联网与密钥，用于开发与自动化测试
+    # dashscope = 阿里云百炼真实语义向量，需要 API Key
+    provider: hashing
+    # 1024 维：百炼 text-embedding-v3 与 BGE-M3 均支持该维度，换模型无需重建向量集合
+    dimension: 1024
+    model: text-embedding-v3
+    base-url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    # API Key 请通过环境变量 KB_EMBEDDING_API_KEY 注入，或写入 application-local.yml（不入库）
+    api-key: ${KB_EMBEDDING_API_KEY:}
+    batch-size: 10
+    timeout-seconds: 60
+    max-retries: 2
+  # Milvus 向量库（阶段5）
+  milvus:
+    host: 127.0.0.1
+    port: 19530
+    collection-name: kb_chunk
+    # HNSW 在中小规模数据上召回率与延迟表现最优
+    index-type: HNSW
+    metric-type: COSINE
+    index-extra-param: '{"M":16,"efConstruction":200}'
+    search-extra-param: '{"ef":64}'
+    insert-batch-size: 500
+    # 写入/删除后是否 flush。默认 false：flush 会封 segment 并重建索引，
+    # 实测把单次写入从毫秒级拖到约 10 秒；检索用 STRONG 一致性，未 flush 的数据同样可见
+    flush-after-write: false
+    # 【P6-02 D5】调用级超时与重试隔离。Milvus 停机（尤其端口仍被内核接受）时，
+    # SDK 默认"无调用超时 + 自带重试"会让单次删除挂约 10 分钟、检索约 200 秒。
+    # 这里把重试收归业务层：SDK 每次调用只打一发，失败由 VectorDeleteService 的
+    # 有限重试 + 死信补偿负责。
+    # 单次 RPC 超时毫秒，超出 [1000,60000] 回落 10000
+    rpc-timeout-ms: 10000
+    # SDK 内部重试次数，0=关闭（推荐）；超出 [0,5] 回落 0
+    sdk-max-retry-times: 0
+    # 慢调用标记阈值毫秒：超过则打【D5-MILVUS-SLOW】WARN 并累加 app.milvus.slow_call；超出 [100,60000] 回落 3000
+    slow-call-threshold-ms: 3000
+    # 已知不可用（冷却窗口内）时快速失败，不再重试；设为 false 退回存量"始终重试"行为
+    fail-fast-on-unavailable: true
+    # 【P6-03 任务 2.1/2.3/2.4】客户端状态与销毁兜底。指标 app.milvus.client_state（0 正常/1 冷却/2 销毁）
+    # 与 app.milvus.cooldown_remaining_seconds 让看板直接看到"哪些实例在冷却"；
+    # 销毁走信号量限流，队列满/失败都要可在 app.milvus.destroy_queue_depth、
+    # app.milvus.destroy_failure_total、app.milvus.destroy_rejected_total 上看见。
+    # 并发销毁上限：超过则回退"跳过本次销毁并记 destroy_rejected_total"，避免句柄泄漏扩散；超出 [1,8] 回落 2
+    destroy-max-concurrent: 2
+    # 离线判定阈值秒：连续失败且离线超过该值才算"持续离线"（P1 告警），否则按"短时抖动"（P3）观察；超出 [5,3600] 回落 60
+    offline-threshold-seconds: 60
+    # 告警 webhook（企微机器人等）：留空=只打结构化 WARN 日志，不发网络请求
+    alert-webhook-url: ''
+    # 【P6-04 任务 1.1】恢复窗口：Milvus 恢复后第一次建连往往仍要烧掉一个完整 RPC 超时
+    # （P6-03 实测 10.18s），窗口内若继续让业务请求同步建连，用户会先吃一次 10 秒慢请求。
+    # 这里冷却结束即开"恢复窗口"，窗口内请求快速失败（打 recover_window=true），
+    # 由后台单线程用 recover-probe-timeout-ms 的短超时预探测，成功后直接转 NORMAL。
+    # 窗口毫秒，超出 [1000,120000] 回落 10000
+    recover-window-ms: 10000
+    # 预探测单次超时毫秒：只探"能否建连 + 轻量 listCollections"，超出 [200,10000] 回落 2000
+    recover-probe-timeout-ms: 2000
+    # 冷却队列容量：仅内存排障用（重启即清空），满了丢弃新失败记录并打 app.milvus.cooldown_queue_overflow_total；超出 [1,10000] 回落 128
+    cooldown-queue-max-size: 128
+    # 【P6-04 任务 2.1】告警静默窗口毫秒：同一维度（实例+故障类型）在窗口内只推一次，0=不静默；超出 [0,3600000] 回落 60000
+    alert-silence-window-ms: 60000
+    # 【P6-05 任务 1.2】集合预热保护：Milvus 刚启动加载集合时"慢但成功"不是故障。
+    # 预热期内成功调用只记 app.milvus.warmup_slow_call_total 与【P6-05 MILVUS-WARMUP-SLOW】日志，
+    # 不触发冷却/告警；失败调用仍走故障链路（预热是"原谅慢"，不是"原谅错"）。
+    # 关闭后回到 P6-04 行为：慢调用（成功或失败）都可能触发冷却标记。
+    warmup-protection-enabled: true
+    # 预热窗口毫秒，区间 [1000,600000]；越界回落默认 30000
+    warmup-timeout-ms: 30000
+    # 【P6-06 D16】降级态后台周期探活：恢复后即使没有业务请求，也会按此周期重建连接
+    # 并在成功后触发恢复通知。下限 5000ms，避免探活本身成为 Milvus 的压力源。
+    probe-interval-ms: 15000
+    probe-initial-delay-ms: 15000
+    # 【P4-02】懒初始化重试：客户端不再在 Bean 创建期建连，首次使用（检索/健康探测）时才连，
+    # 连不上不阻断启动；三个参数分别控制"一次初始化试几次 / 两次之间等多久 / 整次失败后冷却多久"。
+    # 冷却窗口很关键：没有它，Milvus 长时间不可用时每个请求都要重走 3 次尝试 + 退避，
+    # 向量路会从"降级"变成"拖慢整条链路"。
+    retry:
+      # 单次懒初始化最大尝试次数，超出 [1,5] 回落 3
+      max-attempts: 3
+      # 两次尝试之间的退避毫秒，超出 [0,5000] 回落 500
+      backoff-ms: 500
+      # 整次失败后的冷却毫秒，窗口内直接判不可用、不再重试；P6-03 起下限收紧为 1000ms，超出 [1000,60000] 回落 5000
+      failure-cooldown-ms: 5000
+  # 检索默认参数（阶段5）
+  retrieval:
+    default-top-k: 5
+    # 相似度下限与 Embedding 实现强相关，换模型需重新标定
+    default-min-score: 0.15
+    # 【P6-04 任务 5.1】检索缓存总开关：配置值只决定启动初值，
+    # 运行期由管理员接口 /api/rag/retrieval/cache/switch 覆盖（不持久化，重启回到这里），
+    # 关闭后检索不计算指纹、不读写 Redis，直接走真实检索；变更写审计。
+    cache-switch:
+      enabled: true
+  # 查询路由与混合检索（阶段6）
+  rag:
+    # 向量分权重，剩余权重给关键词命中度；1.0 表示退化为纯向量检索
+    vector-weight: 0.7
+    # 候选倍数：先按 topK×倍数多召回再重排，避免重排只在错误的小集合里排序
+    candidate-multiplier: 3
+    max-candidates: 60
+    # 完整子串命中时的关键词加分
+    exact-match-bonus: 0.3
+    # 复杂度分数达到该阈值即判定为复合任务
+    complex-threshold: 3
+    max-sub-queries: 3
+    min-sub-query-length: 2
+    # 复合任务是否启用多子查询检索（阶段7 接入 Agent 前的能力）
+    enable-multi-query: true
+    # 【P3-06】向量检索熔断与自适应重试（只包向量库远程调用；全局总开关默认关闭 = 无重试无熔断，与基线一致）
+    circuit:
+      enabled: false
+      # 可重试异常（连接/读超时、5xx、网络类）的最大重试次数
+      max-retries: 2
+      # 指数退避基数（毫秒）：第 n 次等待 base * 2^(n-1)，整体封顶 8*base 且不超过 2s
+      backoff-base-ms: 200
+      # 滑动窗口样本数（失败率统计口径）
+      window-size: 20
+      # 失败率阈值：达到即打开熔断（0~1）
+      failure-rate-threshold: 0.5
+      # 熔断冷却时长（毫秒）：冷却结束进入半开探测
+      cooldown-ms: 30000
+    # 【P3-05】上下文窗口裁剪（重排之后、送入 LLM 之前；全局总开关默认关闭 = 分片原样透传）
+    truncate:
+      enabled: false
+      # 上下文 token 上限（估算口径：中日韩 1 token/字，其余 4 字符/token）
+      max-context-tokens: 3000
+      # 预留模型应答 token 余量：实际可用 = 上限 - 余量
+      reserve-answer-tokens: 800
+      # score（按 rerank 分数优先）/ recency（按文档最新优先）
+      strategy: score
+    # 【P3-04】查询改写（Query Rewrite）：检索前置可选环节（远端大模型调用；全局总开关默认关闭 = 基线行为不变）
+    rewrite:
+      enabled: false
+      endpoint: ${KB_REWRITE_ENDPOINT:}
+      api-key: ${KB_REWRITE_API_KEY:}
+      model: ${KB_REWRITE_MODEL:qwen-plus}
+      # simple（扩写/同义，1 条）/ multi（多角度拆解 N 条）/ decompose（复杂问题拆解）
+      strategy: simple
+      # multi/decompose 子查询数量上限
+      max-sub-queries: 3
+      # 单次调用超时（毫秒）；超时即降级为原始 query
+      timeout-ms: 1500
+    # 【P3-03】Rerank 重排（外部模型远程调用；全局总开关默认关闭 = 行为与基线一致）
+    rerank:
+      enabled: false
+      # 外部 rerank 服务地址（兼容通用 POST /rerank 协议：{model, query, documents, top_n}）
+      endpoint: ${KB_RERANK_ENDPOINT:}
+      api-key: ${KB_RERANK_API_KEY:}
+      model: ${KB_RERANK_MODEL:bge-reranker-v2-m3}
+      # 送入重排的候选数（默认 20）
+      candidate-top-n: 20
+      # 重排后保留条数（默认 5，可按知识库覆盖）
+      top-n: 5
+      # 单次调用超时（毫秒）；超时即降级为原始召回顺序
+      timeout-ms: 1500
+    # 【P3-02】检索结果缓存（只缓存检索阶段产出，不缓存大模型回答；Redis 承载，无建表）
+    parallel:
+      enabled: false
+      core-pool-size: 4
+      max-pool-size: 8
+      # 有界队列容量（满则由调用线程执行，不丢任务）
+      queue-capacity: 50
+      # 单个知识库子任务超时（毫秒）；超时只丢弃该库结果
+      task-timeout-ms: 1500
+      # 合并策略：mixed（全局分数排序，默认）/ separate（按库分组 + 优先级）
+      merge-strategy: mixed
+    cache:
+      # 全局开关：关闭后缓存完全旁路（行为与基线一致）
+      enabled: true
+      # 缓存有效期（秒）
+      ttl-seconds: 3600
+      # 归一化后短于该长度的查询不缓存（避免"好""是"这类噪声占满缓存）
+      min-query-length: 4
+      # 单实例最大条目数（超出按最旧淘汰；服务端建议再配 allkeys-lfu + maxmemory）
+      max-entries: 2000
+      # 内容指纹校验：文档/切片变更后缓存自动失效（关闭后仅靠 TTL 与手动清理）
+      content-version-check: true
+    # 【P3-01】检索链路详细日志（不建新表，落 Redis 有界列表；query/召回/剔透明细统一截断）
+    #   enabled=false 时只保留 Micrometer 指标，不写明细日志
+    trace:
+      enabled: true
+      # 保留条数（有界列表，超出自动裁剪）
+      max-entries: 500
+      # 保留时长（小时）
+      ttl-hours: 72
+  # 轻量 Agent（阶段7）
+  agent:
+    # 运行模式：local=本地模拟模式（默认，确定性规则，不联网、无需密钥）；
+    # llm=大模型 Function Calling 模式（需配置 api-key）。
+    # 切换模式只需改这一行，ReAct 引擎、工具、权限逻辑完全共用
+    mode: local
+    # ReAct 循环硬性轮数上限（兜住"反复调用同一工具"这类失控）
+    max-rounds: 6
+    # 单次工具调用默认返回条数
+    top-k: 5
+    # 单次工具返回给规划器的最大片段数，避免上下文膨胀
+    max-fragments-per-step: 3
+    # 单个片段最大字符数，超出截断
+    max-fragment-chars: 200
+    # ---- 以下仅 llm 模式生效（OpenAI 兼容协议，默认 DeepSeek）----
+    base-url: https://api.deepseek.com/v1
+    model: deepseek-chat
+    # 密钥只从环境变量注入，不写入仓库
+    api-key: ${KB_AGENT_API_KEY:}
+    timeout-seconds: 60
+    max-retries: 1
+  # 检索结果缓存（阶段8）
+  cache:
+    retrieval:
+      # 是否启用；缓存只是加速手段，关掉不影响功能正确性
+      enabled: true
+      # 缓存有效期（秒）。文档变更时会整体失效，因此 TTL 主要用于兜底陈旧数据
+      ttl-seconds: 300
+      # 单次缓存的命中条数上限，避免超大响应占用内存
+      max-hits: 20
+      key-prefix: 'kb:cache:retrieval:'
+  # 会话管理（阶段8）
+  chat:
+    # 会话有效期（天）：到期自动回收，避免 Redis 无限增长
+    session-ttl-days: 7
+    # 单会话保留的消息条数上限
+    max-messages: 200
+    # 上下文窗口：送入规划器的最近消息条数
+    context-window-messages: 6
+    # 上下文窗口的字符上限（与条数上限共同防止上下文膨胀）
+    context-window-chars: 2000
+    # 会话列表最多返回条数
+    max-sessions-per-user: 50
+    # 追问判定：问题长度不超过该值且含指代词时，才拼接上一轮问题
+    follow-up-max-length: 8
+    # 会话里保存的 Agent 单步观测摘要长度上限
+    step-observation-chars: 200
+  # 接口限流（阶段8）
+  ratelimit:
+    enabled: true
+    # 固定窗口长度（秒）
+    window-seconds: 60
+    # 单窗口内「用户 + 接口」允许的请求数
+    user-limit: 60
+    # 单窗口内「IP + 接口」允许的请求数（防未登录与多账号绕过）
+    ip-limit: 120
+    # 是否信任 X-Forwarded-For：只有部署在可信代理之后才应打开
+    trust-forwarded-for: false
+    # 只对高成本接口限流；上传与状态轮询不限流，否则前端轮询会把自己限流。
+    #
+    # 【P2-17】path-patterns 用 @ConfigurationProperties 绑定，YAML 数组可以正常生效；
+    #   不配置时使用 RateLimitConfig.DEFAULT_PATTERNS（chat/agent/rag、向量死信重试与批量、
+    #   计数全量重算、回收站批量、审计导出、解析任务/死信重试）。
+    #   注意语义：一旦显式配置即【完全接管】，与默认集合不合并（列表按下标合并会得到
+    #   “半默认半自定义”的怪结果）。所以这里默认不写，保持与代码内置默认值一致；
+    #   需要裁剪或新增时，请把需要的路径【完整】列出，例如：
+    #
+    # path-patterns:
+    #   - /api/chat/**
+    #   - /api/agent/**
+    #   - /api/rag/**
+    #   - /api/vector/dead-letters/*/retry
+    #   - /api/vector/dead-letters/retry-batch
+    #   - /api/kb/count/recalc/all
+    #   - /api/vector/dead-letters/batch/retry
+    #   - /api/vector/dead-letters/batch/archive
+    #   - /api/vector/dead-letters/batch/remove
+    #   - /api/vector/dead-letters/clean/run
+    #   - /api/kb/recycle/batch/restore
+    #   - /api/kb/recycle/batch/remove
+    #   - /api/doc/recycle/batch/restore
+    #   - /api/doc/recycle/batch/remove
+    #   - /api/audit/log/export
+    #   - /api/parse/task/*/retry
+    #   - /api/parse/dl/*/retry
+    #
+    # 启动日志会打印实际生效的集合与来源：「接口限流已注册 | 路径来源=... | 路径模式=[...]」
+  # 查询日志（阶段8，处理 R-20）
+  query-log:
+    enabled: true
+    # 有界列表：最多保留的条数
+    max-entries: 5000
+    # 日志保留天数
+    ttl-days: 14
+  # 【P2-18】监控看板（总览指标 / 解析与死信统计 / 组件健康探测）
+  # 说明：看板全部为"只读聚合查询"，不新增任何业务表，也不新增 Prometheus 指标
+  #       （复用 P2-02 已有埋点，当前取值由总览接口的 micrometer 段返回）。
+  monitor:
+    # 是否启用统计缓存；关闭后每次请求都实时统计（排查"看到的是缓存还是实时值"时使用）
+    cache-enabled: true
+    # 统计结果缓存有效期（秒）：默认 5 分钟，用分钟级陈旧换掉高频全表统计
+    cache-ttl-seconds: 300
+    # "上次成功结果"降级缓存有效期（秒）：实时统计失败时返回它并标记 stale=true
+    last-good-ttl-seconds: 86400
+    # 单组件健康探测超时（毫秒）：依赖假死时必须在 1 秒内给出结论
+    health-timeout-ms: 1000
+    # 健康探测线程数（4 个组件并行探测）
+    health-probe-threads: 4
+    # 健康探测等待队列容量：并发过多时明确返回"探测繁忙"，不无限排队
+    health-queue-capacity: 16
+
+# ------------------------------------------------------------------
+# MyBatis-Plus
+# ------------------------------------------------------------------
+mybatis-plus:
+  configuration:
+    # 数据库下划线字段 -> Java 驼峰属性
+    map-underscore-to-camel-case: true
+    # 查询结果为 null 的字段也参与映射，避免部分场景漏字段
+    call-setters-on-nulls: true
+  global-config:
+    banner: false
+    db-config:
+      id-type: assign_id
+      # 逻辑删除：查询自动追加 deleted = 0，删除转为 UPDATE
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+      # 更新时忽略 null 字段，配合"新建实体只设要改的字段"的用法
+      update-strategy: not_null
+
+# ------------------------------------------------------------------
+# 接口文档：http://localhost:8080/swagger-ui.html
+# ------------------------------------------------------------------
+springdoc:
+  api-docs:
+    enabled: true
+    path: /v3/api-docs
+  swagger-ui:
+    enabled: true
+    path: /swagger-ui.html
+    tags-sorter: alpha
+    operations-sorter: alpha
+    display-request-duration: true
+
+# ------------------------------------------------------------------
+# 可观测性（P2-02）：Prometheus 抓取端点与公共标签
+# 抓取地址：GET /actuator/prometheus（已在 SecurityConfig 中放行免认证）
+# 【E-07】端点暴露策略统一收敛在这里：base 只放"无敏感信息的基础端点"，
+# 各 profile（dev/isolated/docker/prod）按运维需要追加，prod 保持最小集。
+# 注意：include 只决定"端点存不存在"，能不能访问由 app.actuator.access-mode 决定。
+# ------------------------------------------------------------------
+management:
+  tracing:
+    # 【E-12】关闭 Spring Boot 自带的 Micrometer Tracing 自动配置：
+    #   它只要桥接包在类路径上就会创建 Tracer/ObservationRegistry，做不到"默认关闭且零 Bean"。
+    #   本项目由 app.base.tracing.enabled 控制、TracingAutoConfiguration 手工装配，
+    #   关闭时请求链路完全沿用 E-02 的 MDC 逻辑（日志/指标/响应头逐字不变）。
+    enabled: false
+  endpoints:
+    web:
+      exposure:
+        # 只暴露健康检查、info 与 Prometheus 抓取，env/beans/heapdump 等敏感端点保持关闭
+        # env-precheck / rag / cache / redis 等运维端点由 dev/isolated/docker 的 profile 文件追加
+        include: health,info,prometheus
+  endpoint:
+    health:
+      # 不对外暴露组件明细，避免泄露依赖拓扑（dev/isolated/docker 会覆盖为 always）
+      show-details: never
+      # 【P5-01】自定义状态 DEGRADED 的聚合口径：
+      #   Spring 默认只认识 UP/DOWN/OUT_OF_SERVICE/UNKNOWN，未登记的自定义状态会被
+      #   聚合器判成 UNKNOWN——模型维度不匹配时就看不到 DEGRADED（P5-01 S3 实测现象）。
+      status:
+        order: "DOWN,OUT_OF_SERVICE,DEGRADED,UNKNOWN,UP"
+        http-mapping:
+          # DEGRADED 不是故障：检索仍可用（只是提前暴露维度错配），HTTP 必须保持 200，
+          # 否则 k8s 探针会把实例摘掉，反而造成不可用。
+          DEGRADED: 200
+      # 【E-07】分层健康：startupPreCheck / runtimeDependency / application 三个贡献者
+      # 由 Spring 自动聚合进 /actuator/health，这里不额外声明 group，避免与 k8s 探针路径冲突
+  health:
+    redis:
+      # 【E-07】关闭 Spring 内置的 redis 健康贡献者：
+      #   Redis 在本项目是"弱依赖"（缓存/锁可降级），而内置贡献者一旦连不上就把整个
+      #   /actuator/health 判成 DOWN，会让 k8s 误杀实例——与 E-07 的分层策略直接冲突。
+      #   Redis 的可观测性由 runtimeDependency（弱依赖→UP + warnings）与
+      #   kb_rag_cache_* / kb_rag_circuit_* 指标承担，信息不会丢。
+      enabled: false
+  metrics:
+    tags:
+      # 公共标签：多实例/多环境采集时用于区分应用
+      application: kb-backend
+  default-produces-media-type: application/json
+
+# ------------------------------------------------------------------
+# 【E-06】环境健康预检（app.env.health-check）
+#
+# 定位：进程"能不能在这个环境里站起来"的平台能力，与业务配置分开。
+#   强依赖（nacos / mysql）失败 → 直接终止启动（FAIL_FAST）；
+#   弱依赖（redis / milvus / minio）失败 → 按 strategy 决定跳过或终止。
+#
+# 默认关闭：本地开发常常只起 MySQL，如果默认体检，没开 Redis 就起不来。
+# 由 profile 显式打开：isolated / docker / prod；local / dev 保持关闭。
+#
+# 环境变量覆盖（Spring 宽松绑定：健康检查 -> healthcheck）：
+#   APP_ENV_HEALTHCHECK_ENABLED / APP_ENV_HEALTHCHECK_STRATEGY
+#   APP_ENV_HEALTHCHECK_CONNECTTIMEOUTMS / APP_ENV_HEALTHCHECK_RETRYCOUNT
+#   组件级：APP_ENV_HEALTHCHECK_COMPONENTS_NACOS_ENABLED / ..._MYSQL_STRONG 等
+# ------------------------------------------------------------------
+app:
+  env:
+    health-check:
+      # 总开关：false 时不建立任何连接、不打点、不输出探测日志
+      enabled: false
+      # 弱依赖失败策略：SKIP（跳过继续启动）| FAIL_FAST（同样终止）
+      strategy: SKIP
+      # 单组件连接超时（毫秒），实际生效范围 [200, 60000]
+      connect-timeout-ms: 2000
+      # 重试次数（不含首次），用于"容器刚起、端口未监听"的抖动
+      retry-count: 1
+      retry-backoff-ms: 200
+      components:
+        nacos:
+          enabled: true
+          strong: true
+        mysql:
+          enabled: true
+          strong: true
+        redis:
+          enabled: true
+          strong: false
+        milvus:
+          enabled: true
+          strong: false
+        minio:
+          enabled: true
+          strong: false
+      # 【E-08】强弱依赖已完全配置化：上面的 strong 就是唯一事实来源
+      #   代码里不再有"某个组件一定强/一定弱"的判断，启动预检、runtime 探测、
+      #   /actuator/health 三层聚合全部读这里的值。
+      #   取值：true / false（也接受 1/0、yes/no、on/off）；写错会回落代码默认矩阵并打 WARN，
+      #   不会阻塞启动。只支持 nacos / mysql / redis / milvus / minio 五个组件，写别的名字会被忽略。
+      # 【E-08】按需探测限流（只作用于 POST /actuator/env-precheck）
+      #   GET 快照、启动预检、runtimeDependency 缓存探测都不受限流影响。
+      #   单机限流：多副本时每个实例各有一份配额，集群级限流请交给网关。
+      rate-limit:
+        enabled: true
+        # 每秒许可数（Guava RateLimiter 稳定速率）
+        permits-per-second: 2
+        # 1 秒窗口内的突发上限，防止攒够令牌后一次打满
+        window-burst: 3
+
+# ------------------------------------------------------------------
+# 【E-07】Actuator 运维端点访问控制
+# 定位：Actuator 只对内网运维开放，公网不可直达。分三档（越往下越严）：
+#   OPEN          —— 匿名可访问（仅本机调试，或容器内网无 JWT 的场景）
+#   TOKEN         —— 必须是合法 JWT（与 E03 OpenAPI 的 Bearer 令牌同一套校验器）
+#   TOKEN_AND_IP  —— JWT + 来源 IP 白名单（生产默认）
+# 永远免认证：/actuator/health、/actuator/prometheus、/actuator/info（探针与抓取依赖）。
+# 高危端点（shutdown/env/beans/heapdump/...）即使被 include 误放开，也直接 404。
+#
+# 本组支持 Nacos 热刷新（@RefreshScope）：改完 access-mode / 白名单立即生效，无需重启。
+# 环境变量（宽松绑定）：APP_ACTUATOR_ACCESSMODE / APP_ACTUATOR_IPWHITELIST /
+#   APP_ACTUATOR_CUSTOMENDPOINTSENABLED / APP_ACTUATOR_RUNTIMEHEALTHENABLED
+# ------------------------------------------------------------------
+  actuator:
+    # 总开关：false 时访问过滤器整体放行（等价"不接管"），仅用于极端排障
+    enabled: true
+    # 访问模式，取值 OPEN / TOKEN / TOKEN_AND_IP，非法值一律收紧为 TOKEN
+    access-mode: TOKEN
+    # 来源 IP 白名单（仅 TOKEN_AND_IP 生效；为空时只放行回环地址）
+    # 支持精确 IP、10.0.* 通配与 192.168. 前缀写法
+    ip-whitelist: []
+    # 自定义端点（env-precheck）开关：false 时该端点直接 404
+    custom-endpoints-enabled: true
+    # 运行时依赖分层健康是否参与 /actuator/health 聚合
+    # 默认关闭：每次探活真探一轮中间件会拖慢 k8s 探针，容器/生产按需打开
+    runtime-health-enabled: false
+    # 运行时探测结果缓存窗口（毫秒，收敛到 [1000, 600000]）
+    runtime-health-cache-ms: 30000
+    # 【P6-02/D2】高危运维端点的角色校验（在原有 TOKEN / IP 鉴权之上叠加，不替换）
+    # false = 退回"登录即可访问"的旧口径，仅供紧急排障；默认开启
+    role-check-enabled: true
+    # 管理员角色编码，写不写 ROLE_ 前缀都可以（内部统一归一化后比较）
+    admin-roles:
+      - ROLE_ADMIN
+    # 仅管理员可调用的端点（取 /actuator/ 后第一段）
+    # cache/redis 清缓存、rag 重载配置、env-precheck 环境预检都属于高危写操作
+    admin-only-endpoints:
+      - env-precheck
+      - rag
+      - cache
+      - redis
+
+# ------------------------------------------------------------------
+# 【E-09】底座分级令牌桶限流
+# 定位：应用单机层的入口保护，按"流量性质"分三组独立配额。
+#   BUSINESS          —— 用户业务接口（默认按登录用户 ID 限流，未登录降级为 IP）
+#   OPERATE           —— /actuator/** 运维接口（默认按 IP）
+#   INTERNAL_CALLBACK —— /api/internal/** 内部回调（默认按 IP）
+#
+# ★ 默认全部关闭（总开关 + 三个分组开关都是 false），下发后存量接口行为零变化。
+# ★ 本层是单机内存令牌桶，多实例不共享配额；集群全局限流应由网关 / Ingress 承担。
+# ★ 与 E-08 的 app.env.health-check.rate-limit 是两套独立限流：
+#   - 10006 = 运维探测专属（只拦 POST /actuator/env-precheck）
+#   - 10008 = 底座分组限流（本组，entry 级）
+#   POST /actuator/env-precheck 同时受两套约束：先 10006 再 10008。
+#
+# 环境变量（宽松绑定）：APP_BASE_RATELIMIT_ENABLED /
+#   APP_BASE_RATELIMIT_GROUPS_OPERATE_ENABLED 等
+# ------------------------------------------------------------------
+  base:
+    rate-limit:
+      # 总开关：false 时所有分组一律放行（默认 false，向前兼容）
+      enabled: false
+      groups:
+        BUSINESS:
+          enabled: false
+          permits-per-second: 20
+          burst-capacity: 5
+          dimension: USER_ID
+        OPERATE:
+          enabled: false
+          permits-per-second: 5
+          burst-capacity: 2
+          dimension: IP
+        INTERNAL_CALLBACK:
+          enabled: false
+          permits-per-second: 50
+          burst-capacity: 10
+          dimension: IP
+      # 路径前缀约定：决定请求落到哪个分组（运营侧改前缀只需改这里）
+      path-prefix:
+        operate: /actuator/
+        internal-callback: /api/internal/
+
+# ------------------------------------------------------------------
+# 【E-10】结构化日志 + 日志脱敏（默认关闭，关闭时与 E-09 完全一致）
+#
+#   开启后：业务异常 / 限流拒绝 / 请求访问日志统一输出一行 JSON（ELK、Loki 可直接解析），
+#   并按 rules 对敏感值脱敏（手机号、身份证、邮箱、银行卡、token、密钥）。
+#
+#   rules 为空 = 使用内置六条预置规则；自定义规则时整组替换（不是追加），
+#   单条规则 {fieldName, regex, replacement, enabled}：
+#     - fieldName 留空：对该字段值套用（与字段名无关的 PII 用这种）
+#     - fieldName 有值：只对该字段套用（token / password 这类语义字段用这种）
+#   正则写错只会跳过该条并 WARN，不会让应用起不来。
+#
+#   白名单字段不参与脱敏（traceId / errorCode 这类链路标识必须原样保留）。
+#   环境变量（宽松绑定）：APP_BASE_STRUCTLOG_ENABLED / APP_BASE_STRUCTLOG_MASKENABLED
+#
+#   只读端点：/actuator/struct-log（默认不在 exposure.include 里，需要时手动加）
+# ------------------------------------------------------------------
+    struct-log:
+      # 总开关：false 时不注册任何结构化输出，存量日志逐字不变
+      enabled: false
+      # 脱敏开关：需要 enabled 同时为 true；prod 若嫌正则开销可只开 enabled
+      mask-enabled: false
+      # 是否在 JSON 之外再输出一行人类可读日志（本机排障友好）
+      console-readable: true
+      mask-whitelist:
+        - traceId
+        - spanId
+        - timestamp
+        - level
+        - logger
+        - path
+        - ip
+        - userId
+        - group
+        - dimension
+        - key
+        - errorCode
+        - maskFields
+        - extra
+        - elapsedMs
+      # 空列表 = 使用内置六类预置规则（手机号 / 身份证 / 邮箱 / 银行卡 / token / 密钥）
+      rules: []
+# ------------------------------------------------------------------
+# 【E-11】指标规范底座（app.base.metrics）
+#   收敛自建指标的命名 / 标签 / 单位，并治理高基数标签风险。
+#
+#   命名三段式：<prefix><domain>.<subject>_<suffix>
+#     - 前缀统一 app.（与 jvm_ / http_ / system_ 等 Spring 原生指标区分）
+#     - 后缀：counter=_total、timer=_duration_seconds、gauge=_value
+#
+#   【E-13】白名单的唯一源是 ObservabilityTagConst（指标与 Span 共用一份规约）：
+#   本文件的 metrics.tag-whitelist 与 tracing.span-tag-whitelist 是"生效值"，
+#   缺省值来自该类（METRIC_TAG_WHITELIST=34 项 / SPAN_TAG_WHITELIST=18 项，P6-09 D26 + P6-11 N-01）。
+#   注意：这里一旦显式列出清单，就会整体覆盖常量默认值（Spring 绑定是替换不是追加），
+#   所以新增维度必须"常量类 + 本清单"两处同步，否则运行期仍会被 sanitize 丢弃。
+#
+#   tag-whitelist 是"默认拒绝"：不在清单里的标签直接丢弃并 WARN，
+#     这是防标签爆炸的第一道闸；userId / ip / kbId 这类无界键刻意不在清单内，
+#     它们属于 E-10 结构化日志（明细），指标只做低基数聚合。
+#
+#   high-cardinality-threshold 只预警不拦截：单标签唯一值逼近阈值时打结构化告警，
+#     并在 /actuator/metrics-meta 标记该指标为高基数。
+#
+#   deprecated-export-enabled 控制"旧指标是否继续输出"（E-09 的
+#     app.base.rate.limit.reject.total 已标记废弃，迁移完成后置 false 即停旧指标，
+#     无需改代码）。
+#
+# 环境变量（宽松绑定）：APP_BASE_METRICS_ENABLED / APP_BASE_METRICS_TAGWHITELIST 等
+# 只读端点：/actuator/metrics-meta（默认不在 exposure.include 里，需要时手动加）
+# ------------------------------------------------------------------
+    metrics:
+      # 总开关：false 时 E-11 新增埋点零输出（存量指标不受影响）
+      enabled: true
+      # 统一前缀
+      naming-prefix: app.
+      # 标签白名单（默认拒绝；严格按枚举/有限集合来加）
+      tag-whitelist:
+        - profile
+        - outcome
+        - errorCode
+        - method
+        - type
+        - group
+        - dimension
+        - key
+        - component
+        - trigger_type
+        - layer
+        - hit_type
+        - protect_type
+        - op_type
+        - flush_reason
+        - scope
+        - status
+        - strategy
+        - route_mode
+        - field
+        - reason
+        - source
+        # P4-04 死信运维操作（replay / discard）
+        - action
+        # P4-04 Cron 清理任务（snapshot / vector_deadletter）
+        - job
+        # P4-08 模型层（provider / model 都是有限集合：几个 provider + 几个模型文件）
+        - provider
+        - model
+        # P5-04 重建子项知识库ID（基数=知识库数量）与脚本操作人（基数=运维账号数量）
+        - kb_id
+        - operator
+        # P5-02 旧缓存清理模式（dryrun / execute，固定两值）
+        - mode
+        # P5-05 迁移账本（version 基数=迁移脚本数≈40；success=true/false）
+        - version
+        - success
+        # P5-05 子项重试是否超限（true/false，固定两值）
+        - exceed_limit
+        # P6-03 Milvus 客户端状态机：to=NORMAL/COOLDOWN/DESTROYED/DESTROY_FAILED（闭集，基数≤4），
+        # level=P1/P3（告警级别）。不加这两项会在 sanitize 阶段被丢弃，看板只剩无维度曲线。
+        - to
+        - level
+        # P6-07 D14 销毁来源（cooldown_expire / manual_reset / sdk_error，闭集 3 值）：
+        # 冷却到期与人工 reset 终态都叫 DESTROYED，没有这个维度运维分不清是谁销毁的
+        - destroy_source
+        # P6-04 恢复窗口 phase=open/hit/probe_success/probe_fail（固定四值）、
+        # 告警出口 kind=fault/recovery（固定两值）、状态机跃迁 from/to（闭集，基数≤4）。
+        # 与常量清单必须同步，否则 yaml 会整体覆盖默认值；from 漏配会让非法跃迁指标丢维度。
+        - phase
+        - kind
+        - from
+        # P6-04 结果维度 result=success/fail/archive/fast_fail/rate_limited/allow/reject/error：
+        # 向量删除、死信补偿、人工重试、按库限流都用它，但清单历史只有 success 没有 result，
+        # 导致这些指标一直是无维度曲线（实机与 UT 双重验证后补齐）。
+        - result
+      # 高基数检测：默认开启，单标签唯一值超过阈值即告警并标记
+      high-cardinality-check-enabled: true
+      high-cardinality-threshold: 2000
+      # 是否继续导出已废弃指标（新旧并行期为 true）
+      deprecated-export-enabled: true
+      # 注解里写了 userId / ip 这类高风险标签时，是否强制降级为 __redacted__
+      redact-high-risk-tags: true
+
+    # ------------------------------------------------------------------
+    # 【E-12】链路追踪（Micrometer Tracing + Brave + 可选 Zipkin 导出）
+    #
+    #   默认关闭。关闭时：不创建任何 Tracer/Span，TraceTaskScheduler 与线程池包装
+    #   完全走 E-02 的 traceId 逻辑，E-10 结构化日志、E-11 指标行为逐字不变。
+    #   开启后：Controller 与异步调度自动产生 Span，MDC 的 traceId/spanId 由 Brave 写入
+    #   （键名与 E-02/E-10 完全一致，32 位十六进制，长度与 UUID 版一致）。
+    #
+    #   采样：CONSTANT（constant-sample: true=全采 / false=全丢）或 RATIO（sample-ratio）。
+    #   标签白名单：只有名单内的键能进 Span；userId / 原始 IP 这类高基数标签会被丢弃，
+    #   值命中敏感片段的（token/email/phone…）统一替换为 __redacted__（与 E-11 同口径）。
+    #   导出：zipkin.enabled=true 才上报，地址可只写 host:port（自动补 /api/v2/spans）；
+    #   上报器创建失败只 WARN，降级为"只采集不导出"，不影响启动与业务。
+    #   端点：/actuator/tracing-meta 默认不暴露，需要时加入 exposure.include。
+    #
+    # 环境变量（宽松绑定）：APP_BASE_TRACING_ENABLED / APP_BASE_TRACING_SAMPLERTYPE /
+    #   APP_BASE_TRACING_SAMPLERATIO / APP_BASE_TRACING_ZIPKIN_ENABLED 等
+    # ------------------------------------------------------------------
+    tracing:
+      # 总开关，默认 false
+      enabled: false
+      # 采样器：CONSTANT / RATIO
+      sampler-type: CONSTANT
+      # CONSTANT 模式：true=全采样（调试用），false=全丢弃（只保留链路字段不上报）
+      constant-sample: true
+      # RATIO 模式采样比例，越界回落 0.1
+      sample-ratio: 0.1
+      # Controller 入口自动 Span
+      auto-span-controller: true
+      # 异步调度（TraceTaskScheduler）自动 Span；量大时可关掉减少链路条数
+      auto-span-scheduler: true
+      # 是否把 traceId 打进指标标签（默认关；E-13 起该键不再需要加白名单——
+      # 唯一豁免键 trace_id 由 MetricsRegistry.TRACE_CORRELATION_TAG 显式放行，
+      # 作用仅限于"指标点一下跳到链路"，开启后时序数随请求量线性增长，只建议排障窗口临时开）
+      metric-trace-id-tag: false
+      span-tag-whitelist:
+        - http.method
+        - http.path
+        - http.status_code
+        - outcome
+        - errorCode
+        - profile
+        - span.kind
+        # P6-11 N-01：连通性故障的原始堆栈只在服务端日志/链路保留，Span 打标记便于检索
+        - error_raw_stack
+        - component
+        - method
+        - group
+        - dimension
+        - layer
+        # P6-04 Milvus 恢复窗口/状态机/队列溢出：键都是闭集或布尔，
+        # instance 只是 host:port（单实例部署基数为 1），用来在链路上区分"哪台客户端"。
+        - recover_window
+        - instance
+        - state
+        - queueMaxSize
+        - overflowTotal
+        - recoverWindowRemainingMs
+        - probeTimeoutMs
+        - failureStreak
+        - cooldownQueueDepth
+        - milvusState
+        - cooldownMs
+        # P6-09 D26 冷却队列溢出溯源：kbId/docId/chunkId 是无界业务标识，只进 Span 不进指标；
+        # action=被拒的操作名（闭集），reason=cooldown_queue_overflow。
+        - kbId
+        - docId
+        - chunkId
+        - action
+        - reason
+      zipkin:
+        # 默认不上报；开启后会向 endpoint 异步推送
+        enabled: false
+        # 可只写 host:port，自动补 /api/v2/spans
+        endpoint: http://127.0.0.1:9411/api/v2/spans
+        timeout: 3000
+        connect-timeout: 2000
+
+    # ------------------------------------------------------------------
+    # 【P4-01】混合检索（稠密向量 + 关键词 BM25 + 融合 + 重排阈值）
+    #
+    #   默认关闭：enabled=false 时 HybridRetriever 完全走 P3 存量链路
+    #   （hybrid.mode 分发），不创建编排器、不打点、响应体里没有 retrieval 明细。
+    #
+    #   为什么另起 app.rag.retrieval 而不是复用 kb.rag.hybrid：
+    #   kb.rag.hybrid 是 P3-16 的"全局模式开关"（同一个 mode 服务所有请求），
+    #   本组是"请求级策略 + 融合策略 + 重排阈值"的补充能力，两者语义不同；
+    #   同时开启时本组优先（见 HybridRetriever 顶部分支），关闭即回到 kb.rag.hybrid。
+    #
+    #   环境变量前缀：APP_RAG_RETRIEVAL_*（宽松绑定，如 APP_RAG_RETRIEVAL_ENABLED）
+    # ------------------------------------------------------------------
+  rag:
+    # ------------------------------------------------------------------
+    # 【P5-05】向量重建任务的运维参数
+    #
+    #   任务书里写的是 app.base.rag.vector.rebuild.max-item-retry，但 P5-02 已把
+    #   误挂在 app.base 下的 app.rag.* 纠正回来，ConfigYamlAuditor 会把
+    #   app.base.rag.* 判成"缩进错层"，因此这里落在正确的 app.rag.vector 下。
+    # ------------------------------------------------------------------
+    vector:
+      rebuild:
+        # 单个知识库子项允许的最大人工重触发次数（1~20，越界回落 3）
+        # 为什么要有上限：坏数据会让同一个库稳定失败，人肉点一次就重跑一遍向量化
+        max-item-retry: ${RAG_VECTOR_REBUILD_MAX_ITEM_RETRY:3}
+    retrieval:
+      # 总开关：false = 完全沿用 P3 存量检索链路
+      enabled: false
+      # 默认策略：AUTO / VECTOR_ONLY / BM25_ONLY / MIX
+      # AUTO 按配置里哪几路可用自动决定，请求入参 retrievalStrategy 可临时覆盖
+      strategy: AUTO
+      # 融合策略：RRF（只看名次，抗分数量纲差异）| WEIGHT_SUM（归一化后加权，保留分差）
+      fusion: RRF
+      # RRF 的 k 值，越大越平滑；实际生效范围 [1, 1000]
+      rrf-k: 60
+      # 双路并行等待上限（毫秒），超时即按已返回的一路降级；范围 [50, 5000]
+      timeout-ms: 800
+      # 候选放大倍数：按 topK 的倍数召回再截断，提升融合召回率；范围 [1, 10]
+      candidate-multiplier: 3
+      # 关键词查询最短长度（汉字按字符计），过短（如单字）直接跳过 BM25；范围 [1, 10]
+      bm25-min-query-length: 2
+      vector:
+        enabled: true
+        # 单路召回上限（与 candidate-multiplier 相乘后仍受此值约束）
+        top-n: 30
+        weight: 1.0
+      bm25:
+        enabled: true
+        top-n: 30
+        weight: 0.5
+      rerank:
+        enabled: true
+        # 送入重排的候选数上限，也是最终返回片段数的上限来源
+        top-k: 10
+        # 阈值：重排后丢弃分数低于该值的片段；0 表示不过滤；范围 [0, 1]
+        # 注意：阈值语义依赖重排器输出的分数归一化方式，切换重排策略后需重新校准
+        threshold: 0.0
+      # 【P4-02】检索缓存口径：把"策略/融合/阈值/重排开关"的指纹并入 P3-02 检索缓存 key。
+      # 解决的问题：切换融合策略或阈值后，旧 key 仍被命中，表现为"配置改了却还是老结果"。
+      # 关掉它（false）会逐字回到 P4-01 的旧 key 口径，作为灰度回滚通道（可复用旧缓存）。
+      cache:
+        fingerprint-enabled: true
+
+    # 【P4-08】RAG 模型层（可插拔：本地 ONNX / Ollama / OpenAI 兼容远程）
+    #   默认 embedding-provider=hashing、rerank-provider=none：与 P3/P4-07 行为逐字一致，
+    #   存量单测与回归不依赖任何模型文件；演示环境把 embedding-provider 改成 onnx-bge-m3、
+    #   rerank-provider 改成 onnx-bge-rerank-mini 即切到本地离线模型（模型文件放 data/models）。
+    #   allow-fallback=false：模型不可用时直接报错，避免"哈希向量冒充模型效果"。
+    model:
+      # hashing | onnx-bge-m3 | ollama | openai
+      embedding-provider: ${RAG_MODEL_EMBEDDING_PROVIDER:hashing}
+      # none | onnx-bge-rerank-mini | ollama | openai
+      rerank-provider: ${RAG_MODEL_RERANK_PROVIDER:none}
+      # 模型不可用时是否降级（true=退回哈希向量并继续，false=直接失败）
+      allow-fallback: ${RAG_MODEL_ALLOW_FALLBACK:false}
+      onnx:
+        # 模型缓存目录（compose 挂命名卷，容器重建不丢）
+        model-cache-dir: ${RAG_MODEL_ONNX_CACHE_DIR:data/models}
+        # 是否允许联网下载；false 时只读本地文件，缺失即健康 DOWN
+        download-enabled: ${RAG_MODEL_ONNX_DOWNLOAD_ENABLED:true}
+        embedding-model-file: ${RAG_MODEL_ONNX_EMBEDDING_FILE:bge-m3.onnx}
+        embedding-model-url: ${RAG_MODEL_ONNX_EMBEDDING_URL:}
+        embedding-md5: ${RAG_MODEL_ONNX_EMBEDDING_MD5:}
+        rerank-model-file: ${RAG_MODEL_ONNX_RERANK_FILE:bge-reranker-v2-mini.onnx}
+        rerank-model-url: ${RAG_MODEL_ONNX_RERANK_URL:}
+        rerank-md5: ${RAG_MODEL_ONNX_RERANK_MD5:}
+        # 词表文件（WordPiece vocab.txt）；缺失时 ONNX 健康 DOWN 并提示放置路径
+        vocab-file: ${RAG_MODEL_ONNX_VOCAB_FILE:vocab.txt}
+        vocab-url: ${RAG_MODEL_ONNX_VOCAB_URL:}
+        # wordpiece（读 vocab.txt）| simple（字符级，仅用于链路验证/合成模型）
+        tokenizer: ${RAG_MODEL_ONNX_TOKENIZER:wordpiece}
+        # 向量维度必须与模型输出一致（BGE-M3=1024、bge-small-zh=512）
+        dimension: ${RAG_MODEL_ONNX_DIMENSION:1024}
+        max-seq-len: ${RAG_MODEL_ONNX_MAX_SEQ_LEN:512}
+        batch-size: ${RAG_MODEL_ONNX_BATCH_SIZE:8}
+        intra-op-threads: ${RAG_MODEL_ONNX_INTRA_THREADS:2}
+        inter-op-threads: ${RAG_MODEL_ONNX_INTER_THREADS:1}
+        inference-timeout-ms: ${RAG_MODEL_ONNX_INFERENCE_TIMEOUT_MS:5000}
+        download-timeout-ms: ${RAG_MODEL_ONNX_DOWNLOAD_TIMEOUT_MS:60000}
+      ollama:
+        endpoint: ${RAG_MODEL_OLLAMA_ENDPOINT:http://host.docker.internal:11434}
+        embedding-model: ${RAG_MODEL_OLLAMA_EMBEDDING_MODEL:bge-m3}
+        rerank-model: ${RAG_MODEL_OLLAMA_RERANK_MODEL:bge-reranker}
+        timeout-ms: ${RAG_MODEL_OLLAMA_TIMEOUT_MS:5000}
+      remote:
+        # OpenAI 兼容接口基址，如 https://dashscope.aliyuncs.com/compatible-mode/v1
+        endpoint: ${RAG_REMOTE_MODEL_ENDPOINT:}
+        # 密钥只从环境变量读，仓库里没有明文
+        api-key: ${RAG_REMOTE_MODEL_KEY:}
+        embedding-model: ${RAG_REMOTE_EMBEDDING_MODEL:text-embedding-v3}
+        rerank-model: ${RAG_REMOTE_RERANK_MODEL:gte-rerank}
+        dimension: ${RAG_REMOTE_DIMENSION:1024}
+        timeout-ms: ${RAG_REMOTE_TIMEOUT_MS:8000}
+      # 【P5-02】集合重建门控（破坏性运维能力，默认关闭）
+      #   打开后仍必须 confirm=true 且目标维度等于当前模型维度，才会真正删集合重建；
+      #   关闭时 POST /api/rag/vector/rebuild-collection 直接返回业务错误、不产生任何写操作。
+      collection-rebuild:
+        enabled: ${RAG_MODEL_COLLECTION_REBUILD_ENABLED:false}
+
+    # 【P4-03】检索历史异步落库兜底（本地消息表重试 + 死信）
+    # 背景：检索历史是旁路数据，主链路（问答/检索响应）绝不能因为它失败而失败。
+    # 落库策略：先直写 kb_rag_query_history；写失败才落 kb_rag_history_outbox，
+    # 由定时扫描器按 retry-interval-ms 重试，超过 max-retries 置 DEAD 停止重试。
+    # 环境变量：APP_RAG_RETRIEVALHISTORY_ENABLED / _MAXRETRIES / _RETRYINTERVALMS /
+    #           _RETRYBATCHSIZE / _DEADLETTERHTHRESHOLD（宽松绑定把 - 去掉并大写）
+    retrieval-history:
+      # 总开关：关闭后不写库也不落 outbox（历史功能整体静默，检索与问答不受影响）
+      enabled: true
+      # 单条消息最大重试次数，超过即转死信；范围 [1, 20]，越界回落 3
+      max-retries: 3
+      # 重试间隔（毫秒），即 next_retry_at = now + 该值；范围 [1000, 3600000]，越界回落 30000
+      retry-interval-ms: 30000
+      # 每轮扫描最多处理多少条待重试消息；范围 [1, 500]，越界回落 50
+      retry-batch-size: 50
+      # 死信堆积告警阈值：DEAD 行数达到该值打一条 WARN（只告警不清库）；范围 [1, 100000]
+      dead-letter-threshold: 100
+      # 【P4-05】死信保留天数：DEAD 且创建时间早于 now-N 天 的记录会被定时任务自动标 DISCARDED；
+      #   范围 [1, 365]，越界回落 7。兜底用，重要反馈请优先人工重放/丢弃（自动丢弃后不可恢复）
+      dead-letter-ttl-days: 7
+      # 【P4-05】是否启用死信自动过期丢弃；false 时死信只能靠 /api/rag/outbox/* 人工处置
+      auto-discard-enabled: true
+      # 【P4-05】自动丢弃扫描频率（cron，Quartz 6/7 段均可）；改频率需重启，TTL/开关支持热更新
+      auto-discard-cron: "0 5 * * * ?"
+      # 【P4-06】自动丢弃前是否先导出 CSV 备份；默认 false（没有持久卷时导出等于写容器层，反而给"已备份"的错觉）
+      #   打开后本批待丢弃记录的原始 payload 先落盘，再标 DISCARDED；导出失败只记 ERROR + 指标，不阻断丢弃
+      auto-discard-export-before: false
+      # 【P4-06】导出目录（相对进程工作目录）；隔离/生产请挂持久卷，容器销毁即丢，不是长期归档
+      dead-letter-export-dir: data/outbox-backup
+
+    # 【P4-07】死信 CSV 归档（导出之后的第二跳：本地卷 → 对象存储）
+    #   默认 local：CSV 落在 data/outbox-backup，本地文件即归档产物，不依赖 MinIO。
+    #   minio：需要 app.rag.outbox.minio.endpoint/bucket（access-key/secret-key 为空时回退 kb.storage.*），
+    #   上传失败自动降级 local 并打点 app_rag_dead_archive_fail_total，不阻断死信丢弃。
+    outbox:
+      # local / minio；写错一律按 local 处理并 WARN，不抛异常（归档是旁路能力）
+      archive-mode: local
+      minio:
+        # 归档桶可以与文档桶不同实例：这里配了 endpoint 就建专用客户端，否则复用 kb.storage.* 的 MinioClient
+        endpoint:
+        bucket:
+        access-key:
+        secret-key:
+        # bucket 内前缀，按 yyyy/MM/dd 自动分区
+        prefix: dead-letter-archive

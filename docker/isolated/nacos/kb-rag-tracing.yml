@@ -1,0 +1,30 @@
+# 【E-13】链路追踪采样配置（Nacos dataId: kb-rag-tracing.yml）
+#
+# 用法一（控制台）：配置管理 → 新建配置 → dataId=kb-rag-tracing.yml、group=DEFAULT_GROUP、格式=YAML，粘贴下面内容后发布。
+# 用法二（命令行）：
+#   curl -X POST "http://127.0.0.1:28848/nacos/v1/cs/configs" \
+#        -d "dataId=kb-rag-tracing.yml&group=DEFAULT_GROUP&type=yaml" \
+#        --data-urlencode "content@docker/isolated/nacos/kb-rag-tracing.yml"
+#
+# 优先级：系统环境变量 > Nacos > application-*.yml 默认值。
+# 注意：compose 里 APP_BASE_TRACING_* 默认全部注释掉——一旦用环境变量注入，就会挡住 Nacos 热更新。
+#
+# 生效方式：Nacos 发布后触发 Spring Cloud EnvironmentChangeEvent → TracingRefreshListener 重新绑定并
+# 交给 DynamicSampler 平滑替换采样决策（不重建 Tracing、不打断在飞 Span）。
+# 校验规则：sampler-type 非法 → 按 CONSTANT；sample-ratio 越界/非数字 → 按 0.1（脏配置不会把采样刷成 100%）。
+# 开关优先级：enabled=false 时无论 ratio 多大都不采样；热刷新永远不能把追踪"顺手打开"。
+
+app:
+  base:
+    tracing:
+      # 总开关：关闭时完全不注册 Tracer/SpanHandler，行为与 E-02 一致
+      enabled: false
+      # CONSTANT（按 constant-sample）或 RATIO（按 sample-ratio）
+      sampler-type: RATIO
+      constant-sample: true
+      # prod 建议 0.05；isolated 调试可 1.0；dev 可 0.2
+      sample-ratio: 0.05
+      # 异步调度（@Scheduled）也建 Span：量大的环境建议关闭
+      auto-span-scheduler: false
+      # 指标上是否带 trace_id（高基数，仅排障窗口临时开）
+      metric-trace-id-tag: false

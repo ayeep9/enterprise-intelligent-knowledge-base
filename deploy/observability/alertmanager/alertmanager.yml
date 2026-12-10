@@ -1,0 +1,68 @@
+# ===================================================================
+# 【P4-06】Alertmanager 配置：企业微信告警触达（邮件为备选占位）
+#
+# 链路：Prometheus(规则) → Alertmanager(路由/抑制) → 转发器 → 企业微信群机器人
+#
+# 为什么中间要一个转发器：
+#   Alertmanager 的 webhook 只发它自己的 JSON（{version,status,alerts:[...]}），
+#   而企业微信群机器人只收 {msgtype,markdown:{content}} 格式，两者不通用。
+#   本仓库提供零依赖转发器 `scripts/wecom-relay.py`（只用 Python 标准库），
+#   由它把 Alertmanager JSON 渲染成 markdown 再投递到企业微信。
+#   （若运维已有企业微信中转网关/prometheus-webhook-wecom 之类，直接把
+#    `RAG_ALERT_WECOM_WEBHOOK_URL` 指向它即可，本文件不用改。）
+#
+# URL 注入方式：
+#   Alertmanager 不支持在配置里展开环境变量，所以本文件用 `__WECOM_WEBHOOK_URL__`
+#   占位，容器启动时由 compose 的 entrypoint 用 sed 替换成环境变量真实值
+#   （未设置时回落到宿主机转发器地址，见 docker/isolated/docker-compose.yml）。
+#   webhook 地址属敏感信息，禁止写进仓库，只能由 `.env`（不入库）注入。
+#
+# 校验：
+#   docker exec rag-dev-alertmanager amtool check-config /tmp/alertmanager.yml
+# ===================================================================
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: wecom
+  group_by: ["alertname", "component"]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+  routes:
+    # critical 立刻发、且 1 小时重复一次，避免淹没在 warning 的合并里
+    - match:
+        severity: critical
+      receiver: wecom
+      group_wait: 5s
+      repeat_interval: 1h
+    - match:
+        severity: warning
+      receiver: wecom
+
+inhibit_rules:
+  # 检索整体挂了的时候，不再重复报"死信堆积"这类衍生告警
+  - source_match:
+      alertname: RagRetrievalErrorRateHigh
+    target_match:
+      component: rag-history-outbox
+    equal: []
+
+receivers:
+  - name: wecom
+    webhook_configs:
+      # 转发器地址（占位符由容器启动时替换，仓库内永不含真实地址）
+      - url: "__WECOM_WEBHOOK_URL__"
+        send_resolved: true
+        max_alerts: 0
+
+  # ---------------------------------------------------------------- 备选：邮件
+  # 未配置 SMTP 时保持注释；密码只从环境变量注入，不落仓库
+  # - name: email
+  #   email_configs:
+  #     - to: "ops@example.com"
+  #       from: "alertmanager@example.com"
+  #       smarthost: "smtp.example.com:587"
+  #       auth_username: "alertmanager@example.com"
+  #       auth_password: "${ALERTMANAGER_SMTP_PASSWORD}"
+  #       require_tls: true

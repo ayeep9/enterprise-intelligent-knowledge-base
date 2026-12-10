@@ -1,0 +1,52 @@
+# ===================================================================
+# Redis 7.x 编排文件（企业智能知识库系统 - 阶段8）
+#
+# 职责（阶段8 的三项能力都落在这里）：
+#   1. 会话持久化：多轮对话上下文 + Agent 历史步骤
+#   2. 高频查询缓存：向量检索结果缓存（TTL 可配）
+#   3. 接口限流：基于用户ID + IP 的固定窗口计数
+#
+# 启动：powershell -ExecutionPolicy Bypass -File scripts\start-redis.ps1
+# 停止：powershell -ExecutionPolicy Bypass -File scripts\stop-redis.ps1
+#
+# 几个刻意的选择：
+#   * appendonly yes：会话是"用户资产"而不是纯缓存，AOF 保证容器重启后不丢最近写入；
+#   * 端口只绑 127.0.0.1：本地开发不暴露到局域网（生产应额外开启 requirepass 与内网 ACL）；
+#   * maxmemory-policy volatile-lru + 代码侧"所有 key 必须带 TTL"的约定：
+#     内存吃紧时只淘汰带 TTL 的键，且永远不会淘汰掉没有过期时间的键；
+#   * 数据放命名卷：Windows 绑定挂载在 Redis 的 AOF 重写上表现很差。
+#
+# name: 独立项目名。docker 目录下有多份编排文件，若不指定项目名，compose 会按
+# 目录名（docker）归为同一项目，启动本文件时会把 kb-milvus 报成 "orphan containers"。
+# ===================================================================
+name: kb-redis
+
+services:
+  redis:
+    image: redis:7.4-alpine
+    container_name: kb-redis
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - volatile-lru
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - kb_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  kb_redis_data:
+    name: kb_redis_data

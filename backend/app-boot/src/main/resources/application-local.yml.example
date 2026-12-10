@@ -1,0 +1,29 @@
+# ===================================================================
+# 本地私有配置模板
+#
+# 使用方式：
+#   1. 复制本文件为同目录下的 application-local.yml
+#   2. 填入自己的数据库账号密码
+#   3. application-local.yml 已被 .gitignore 排除，不会提交到仓库
+#
+# 说明：application.yml 通过 spring.config.import 以 optional 方式加载
+#       application-local.yml，缺失时不会导致启动失败。
+# ===================================================================
+spring:
+  datasource:
+    username: your_db_user
+    password: "your_db_password"
+
+# ------------------------------------------------------------------
+# 【P2-30】对象存储统一配置（推荐）
+#   type = minio（默认，兼容存量）/ seaweed / oss（兼容 S3 的云存储）
+#   旧键 kb.minio.* 仍然生效：本段未配置的项会自动回落到旧键，存量环境无需改动。
+#   切换存储只改 type 一行，业务代码零改动（新存储需提供对应实现类）。
+# ------------------------------------------------------------------
+kb:
+  storage:
+    type: minio
+    endpoint: http://127.0.0.1:9000
+    access-key: minioadmin
+    secret-key: minioadmin
+    bucket: kb-documents

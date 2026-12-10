@@ -1,0 +1,73 @@
+# ===================================================================
+# Spring Boot 配置模板（示例）
+#
+# 用法：复制为 application-local.yml（已在 .gitignore 中排除），
+#      或通过环境变量注入。所有值均为占位符，请勿提交真实凭据。
+# ===================================================================
+server:
+  port: 8080
+
+spring:
+  datasource:
+    url: jdbc:mysql://${KB_DB_HOST:127.0.0.1}:${KB_DB_PORT:3306}/${KB_DB_NAME:kb_db}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: ${KB_DB_USERNAME:kb}
+    password: ${KB_DB_PASSWORD:change_me_db_password}
+    hikari:
+      minimum-idle: 5
+      maximum-pool-size: 20
+  data:
+    redis:
+      host: ${SPRING_DATA_REDIS_HOST:127.0.0.1}
+      port: ${SPRING_DATA_REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:change_me_redis_password}
+      database: 0
+      timeout: 3s
+
+kb:
+  jwt:
+    # 生产环境必须替换为足够长的随机密钥
+    secret: ${KB_JWT_SECRET:change_me_jwt_secret_at_least_32_chars}
+    expire-minutes: 120
+  storage:
+    type: ${KB_STORAGE_TYPE:minio}
+    endpoint: ${KB_MINIO_ENDPOINT:http://127.0.0.1:9000}
+    access-key: ${MINIO_ROOT_USER:change_me_minio_user}
+    secret-key: ${MINIO_ROOT_PASSWORD:change_me_minio_password}
+    bucket: ${KB_MINIO_BUCKET:kb-documents}
+  vector:
+    host: ${KB_MILVUS_HOST:127.0.0.1}
+    port: ${KB_MILVUS_PORT:19530}
+    collection: ${KB_MILVUS_COLLECTION:kb_chunk}
+    dimension: ${KB_MILVUS_DIMENSION:1024}
+  embedding:
+    provider: ${KB_EMBEDDING_PROVIDER:hashing}
+    api-key: ${KB_EMBEDDING_API_KEY:}
+  agent:
+    mode: ${KB_AGENT_MODE:local}
+    api-key: ${KB_AGENT_API_KEY:}
+
+app:
+  migration:
+    enabled: ${APP_MIGRATION_ENABLED:true}
+    fail-on-error: ${APP_MIGRATION_FAIL_ON_ERROR:true}
+  env:
+    healthcheck:
+      enabled: ${APP_ENV_HEALTHCHECK_ENABLED:true}
+      strategy: ${APP_ENV_HEALTHCHECK_STRATEGY:SKIP}
+  actuator:
+    # 生产环境建议开启角色校验并限制暴露端点
+    role-check-enabled: ${APP_ACTUATOR_ROLE_CHECK_ENABLED:false}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: when_authorized
+
+logging:
+  level:
+    root: INFO
+    com.enterprise.kb: INFO

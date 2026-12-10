@@ -1,0 +1,233 @@
+# ===================================================================
+# 【E-06】生产环境（prod profile）
+#
+# 激活方式：SPRING_PROFILES_ACTIVE=prod
+#
+# 与 docker 的差别（生产必须更严格）：
+#   1. 环境预检开启且策略为 FAIL_FAST —— 任何依赖不可用都不允许"带病启动"，
+#      避免流量打进来才发现 Redis/向量库连不上；
+#   2. Nacos 视为强依赖（生产配置中心必须可用），server-addr 由环境变量注入；
+#   3. 不导入任何本地/私有配置片段，全部配置来自环境变量与配置中心；
+#   4. SQL 不打印、日志级别 info，错误栈由 logback 滚动文件承接。
+#
+# ★ 生产迁移策略（E-05 风险边界）：app.migration.enabled 默认 false，
+#   由人工审核脚本后用一次性 Job 执行，禁止应用启动时自动 DDL。
+# ===================================================================
+server:
+  port: ${SERVER_PORT:8080}
+
+spring:
+  config:
+    # 生产不导入仓库内的私有配置片段（application-local.yml 仅供本机开发）
+    import: "optional:nacos:${KB_RAG_NACOS_APP_DATA_ID:kb-app.yml}"
+  datasource:
+    hikari:
+      pool-name: KbProdHikariPool
+      minimum-idle: ${KB_DB_POOL_MIN:10}
+      maximum-pool-size: ${KB_DB_POOL_MAX:50}
+      connection-timeout: 10000
+  cloud:
+    nacos:
+      config:
+        server-addr: ${KB_RAG_NACOS_SERVER_ADDR:127.0.0.1:8848}
+        namespace: ${KB_RAG_NACOS_NAMESPACE:}
+        group: ${KB_RAG_NACOS_GROUP:DEFAULT_GROUP}
+        # 生产必须快速失败：连不上配置中心就不要起来
+        fail-fast: true
+        import-check:
+          enabled: true
+
+app:
+  env:
+    health-check:
+      enabled: true
+      # 生产：任何启用组件失败都终止启动
+      strategy: FAIL_FAST
+      connect-timeout-ms: 3000
+      retry-count: 2
+      retry-backoff-ms: 1000
+      # 【E-08】下面 redis 的 strong: true 就是"按 profile 覆盖默认矩阵"的实例：
+      #   生产把缓存视为硬依赖，缓存不可用即不允许启动；其它环境仍是弱依赖。
+      components:
+        nacos:
+          enabled: true
+          strong: true
+        mysql:
+          enabled: true
+          strong: true
+        redis:
+          enabled: true
+          strong: true
+        milvus:
+          enabled: true
+          strong: true
+        minio:
+          enabled: true
+          strong: true
+  migration:
+    # 生产禁止启动时自动迁移（E-05 风险边界），由人工审核后单独执行
+    enabled: false
+    fail-on-error: true
+  # 【E-07】Actuator 运维端点：生产最严（JWT + IP 白名单双校验）
+  #   暴露面最小化：只留 health / info / prometheus / env-precheck（只读观测），
+  #   shutdown/env/beans 等高危端点即使被 include 也会被黑名单 404。
+  #   IP 白名单为空时只放行回环地址 —— 生产若忘了配白名单，运维从内网也进不来，
+  #   这是刻意的失败安全方向（宁可进不去，不可被公网扫到）。
+  actuator:
+    enabled: true
+    access-mode: TOKEN_AND_IP
+    ip-whitelist: ${APP_ACTUATOR_IPWHITELIST:}
+    custom-endpoints-enabled: true
+    runtime-health-enabled: true
+    # 生产探活频率低但要求"恢复即健康"，窗口取 60s
+    runtime-health-cache-ms: 60000
+
+logging:
+  level:
+    root: info
+    com.enterprise.kb: info
+
+# ------------------------------------------------------------------
+# 【E-07】生产：Actuator 暴露面最小化
+#   与 base 的差别只有 include 的取舍：不放开 rag/cache/redis 等业务运维端点，
+#   health 明细也不对外（show-details: never），依赖拓扑不落到网关日志里。
+#   需要临时排障时用 SSH 隧道 + 本机 token，别改这里。
+# ------------------------------------------------------------------
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,env-precheck
+  endpoint:
+    health:
+      show-details: never
+
+# ------------------------------------------------------------------
+# 【E-09】生产：底座限流默认关闭，需要时按分组收紧（示例，取消注释即生效）。
+#   建议先只开 OPERATE：运维端点最容易被打穿，且不影响业务流量。
+#   注意本组是单机令牌桶，多副本各自计数；集群统一配额请交给网关 / Ingress。
+# ------------------------------------------------------------------
+#  base:
+#    rate-limit:
+#      enabled: true
+#      groups:
+#        OPERATE:
+#          enabled: true
+#          permits-per-second: 2
+#          burst-capacity: 1
+#          dimension: IP
+#        BUSINESS:
+#          enabled: true
+#          permits-per-second: 10
+#          burst-capacity: 3
+#          dimension: USER_ID
+
+# ------------------------------------------------------------------
+# 【E-10】prod：建议只开结构化输出、按审计要求决定是否开脱敏
+#   mask-enabled=false 时不跑正则，省 CPU；若合规要求日志不落 PII，再置 true。
+#   注意：脱敏只作用于日志，数据库与缓存里的原始数据不会被改写。
+# ------------------------------------------------------------------
+#  base:
+#    struct-log:
+#      enabled: true
+#      mask-enabled: true
+#      console-readable: false
+
+# ------------------------------------------------------------------
+# 【E-11】prod：收紧高基数阈值并启用高风险标签降级
+#   阈值从 2000 收到 200（生产序列基数增长更快，早告警早排查）；
+#   deprecated-export-enabled 在旧指标迁移完成后置 false，即可停掉旧序列。
+# ------------------------------------------------------------------
+#  base:
+#    metrics:
+#      enabled: true
+#      high-cardinality-check-enabled: true
+#      high-cardinality-threshold: 200
+#      deprecated-export-enabled: true
+#      redact-high-risk-tags: true
+
+# ------------------------------------------------------------------
+# 【E-12】prod：链路追踪示例（默认关闭；需要接入 Zipkin 时取消注释）
+#   - 采样 5%：既能看到长尾链路，又不会把存储打满
+#   - 关闭调度 Span：定时任务数量多、价值低，优先保 HTTP 链路
+#   - 导出失败只 WARN，业务不受影响（上报器内部异步队列 + 有界）
+#   - E-13：导出失败会计入 app.base.tracing.reporter.failed_total{reason=execute|enqueue}，
+#     建议对该指标配告警（链路静默断掉是最难发现的一类故障）
+# ------------------------------------------------------------------
+#  base:
+#    tracing:
+#      enabled: true
+#      sampler-type: RATIO
+#      sample-ratio: 0.05
+#      auto-span-controller: true
+#      auto-span-scheduler: false
+#      zipkin:
+#        enabled: true
+#        endpoint: http://zipkin.monitoring.svc:9411/api/v2/spans
+#        timeout: 3000
+#        connect-timeout: 2000
+
+# ----------------------------------------------------------------------
+# 【P4-01】混合检索示例（生产建议：开启但把阈值调到能真正挡掉噪声的位置）
+#
+#   注意：
+#   1. 阈值与重排器强相关——kb.rag.rerank-strategy.strategy 换成 model_rerank 后
+#      分数分布会变，必须重新校准 threshold，否则可能把结果全滤空。
+#   2. 关键词路走 MySQL 全文索引（ft_chunk_content），需确认该索引存在：
+#      GET /actuator/health 中 ragRetrieval.bm25 = UP。
+# ----------------------------------------------------------------------
+# app:
+#   rag:
+#     retrieval:
+#       enabled: true
+#       strategy: AUTO
+#       fusion: RRF
+#       timeout-ms: 500
+#       vector:
+#         enabled: true
+#         weight: 1.0
+#       bm25:
+#         enabled: true
+#         weight: 0.6
+#       rerank:
+#         top-k: 6
+#         threshold: 0.25
+
+# 【P4-02】Milvus 懒初始化重试（生产：Milvus 有独立运维保障，重试不必太多；
+# 冷却窗口给大一些，避免故障期间把向量库当探针反复打）
+# kb:
+#   milvus:
+#     retry:
+#       max-attempts: 3
+#       backoff-ms: 800
+#       failure-cooldown-ms: 30000
+#
+# 【P4-02】缓存指纹开关（生产必须保持 true，否则切策略会读到旧结果；
+# 只有"灰度回滚"场景才临时置 false）
+# app:
+#   rag:
+#     retrieval:
+#       cache:
+#         fingerprint-enabled: true
+
+# 【P4-03】检索历史异步落库兜底（生产样例：重试更慢更少，死信阈值抬高避免噪声告警）
+#app:
+#  rag:
+#    retrieval-history:
+#      enabled: true
+#      max-retries: 3
+#      retry-interval-ms: 60000
+#      retry-batch-size: 100
+#      dead-letter-threshold: 200
+#      # 【P4-05】死信保留天数（默认 7）：超过即自动标 DISCARDED，兜底用
+#      dead-letter-ttl-days: 30
+#      # 【P4-05】自动过期丢弃开关（默认 true）
+#      auto-discard-enabled: true
+#      # 【P4-06】丢弃前导出 CSV 兜底（默认 false；先给容器挂持久卷再打开，导出失败不阻断丢弃）
+#      auto-discard-export-before: false
+#      dead-letter-export-dir: data/outbox-backup
+#      # 【P4-07】死信 CSV 归档模式：local（默认，本地卷即归档）/ minio（上传对象存储）
+#      archive-mode: local
+#      # 仅在 archive-mode=minio 时生效：配了 endpoint 就建专用客户端；access-key/secret-key 为空回退 kb.storage.*
+#      # minio.endpoint: http://127.0.0.1:9000
+#      # minio.bucket: kb-dead-archive

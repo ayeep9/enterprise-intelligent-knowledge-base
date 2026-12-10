@@ -1,0 +1,42 @@
+# ==============================================================================
+# P3-28 · L2 缓存（Redis 侧）回写批量配置 —— Nacos 独立 dataId
+# dataId : kb-rag-l2-write-batch.yml
+# group  : DEFAULT_GROUP（与其它 kb-rag-*.yml 一致）
+# 引入方式：application-{dev|isolated}.yml 里
+#   spring.config.import: optional:nacos:${KB_RAG_NACOS_L2_WRITE_BATCH_DATA_ID:kb-rag-l2-write-batch.yml}
+# ==============================================================================
+# 作用范围（只影响这一条流）：
+#   - 分层缓存 L2（Redis）的「SET + ZADD + N×SADD」三处写，改为请求内攒批、请求边界一次 pipeline 提交
+#   - L1 Caffeine 完全不动：命中/写入依旧同步立即生效
+#   - P3-25 的「检索结果缓存写」队列、P3-26 批量熔断、P3-27 并发兜底、P3-23 统一超时：全部复用，不新增
+#
+# 优先级：系统环境变量 > Nacos > application-*.yml 默认值
+#   容器里若设置了 KB_RAG_L2_WRITE_BATCH_*，Nacos 的改动将不生效（env 会硬覆盖）。
+#
+# 校验规则（非法即整块拒绝，保留上一版快照，只打 WARN）：
+#   enable                : 总开关，false 时子项不做校验（关闭态只需不生效）
+#   batch-max-size        : 1 ~ 500
+#   batch-flush-threshold-ms : 0 ~ 60000（0 表示只按条数 / 请求结束刷出）
+#   flush-on-request-end  : true=请求结束刷出剩余条目；false=丢弃并告警
+#
+# 推送示例（curl）：
+#   curl -X POST "http://127.0.0.1:28848/nacos/v1/cs/configs" \
+#        -d "dataId=kb-rag-l2-write-batch.yml&group=DEFAULT_GROUP&type=yaml" \
+#        --data-urlencode "content@docker/isolated/nacos/kb-rag-l2-write-batch.yml"
+#
+# 端点示例：
+#   curl http://127.0.0.1:18080/actuator/redis/l2-write-batch
+#   curl -X POST http://127.0.0.1:18080/actuator/redis/l2-write-batch/reset -H "Content-Type: application/json" -d '{"reason":"manual"}'
+# ==============================================================================
+
+kb:
+  rag:
+    l2-write-batch:
+      # 总开关：true=启用 L2 回写批量；false=保持 P3-27 原有「熔断线程池 + 即时单条写」
+      enable: true
+      # 攒够多少条立即提交（1~500）。设为 1 等价"每条都提交"，相当于关闭合并收益
+      batch-max-size: 20
+      # 队首条目排队超过该毫秒数就提前刷出（0~60000）；懒触发实现，不额外起调度线程
+      batch-flush-threshold-ms: 200
+      # 请求结束是否刷出剩余条目；false 时残留条目会被丢弃并打 WARN（不静默）
+      flush-on-request-end: true

@@ -1,0 +1,34 @@
+# =====================================================================
+# 【P3-23】全链路 Redis 依赖「统一超时」配置样例
+# ---------------------------------------------------------------------
+# 用法（隔离 Nacos 控制台 http://127.0.0.1:28848/nacos 或下面这条命令）：
+#   curl -X POST 'http://127.0.0.1:28848/nacos/v1/cs/configs' \
+#        -d 'dataId=kb-rag-redis-global.yml' \
+#        -d 'group=DEFAULT_GROUP' \
+#        -d 'type=yaml' \
+#        --data-urlencode 'content@docker/isolated/nacos/kb-rag-redis-global.yml'
+#
+# 生效优先级：系统环境变量 > Nacos（本文件） > application-*.yml 默认值
+#   - 环境变量存在即硬覆盖（compose 里 KB_RAG_REDIS_GLOBAL_* 默认全部注释，避免挡掉热更新）
+#   - 推送后由 RagRedisGlobalTimeoutRefreshListener 热替换快照，新请求立刻生效，无需重启
+#
+# 与 P3-20/P3-22 的边界：
+#   - 本组配置只约束「非缓存链路」的 Redis 调用（解析队列、慢查询阈值、裁剪配置、
+#     导出任务、反馈计数、限流、分布式锁等）
+#   - 分层缓存的 Redis 读写仍由 kb.rag.cache.layer.slow-timeout-ms 控制（优先级更高），
+#     缓存链路熔断状态机（P3-22）不受本组配置影响
+# =====================================================================
+kb:
+  rag:
+    redis:
+      global:
+        # 全局超时总开关：false=完全退回改造前行为（仅 Lettuce 自身 timeout 兜底）
+        enable-global-timeout: true
+        # 单次 Redis 操作默认超时（毫秒，1~5000）：超时立即快速降级并抛 RagRedisTimeoutException
+        default-op-timeout-ms: 300
+        # 超时/慢操作告警阈值（毫秒，1~5000，不能大于 default-op-timeout-ms）
+        #   超过该阈值即打 WARN，用来定位"哪段代码慢"
+        log-warn-threshold-ms: 150
+        # 超时白名单（key 前缀）：长轮询 / 持久任务 / 大 key 扫描等不希望被打断的 key
+        #   例：["kb:parse:queue", "kb:doc:snapshot"]，空列表=不做任何豁免
+        timeout-exclude-keys: []

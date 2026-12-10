@@ -1,0 +1,77 @@
+# ===================================================================
+# 【P4-05】Prometheus 告警规则：RAG 检索链路
+# 
+# 设计口径（与 P4-04 SLO 看板同源，指标名都是 E-11 规约下 `app.` 前缀 + 自动后缀）：
+# 1. 只对"用户可感知的坏结果"告警：检索错误率、死信堆积、定时清理连续失败；
+# 2. 每条规则都带 `runbook` 一句话处置建议，避免半夜收到告警还要翻文档；
+# 3. `for` 窗口刻意放大一档：单点抖动不告警，持续劣化才告警（降低告警疲劳）。
+# 
+# 加载方式：docker/isolated/prometheus.yml 的 `rule_files` 已指向本目录（只读挂载）。
+# 校验：promtool check rules deploy/observability/alert-rules/rag-alert-rules.yml
+# ===================================================================
+
+groups:
+  - name: rag-retrieval-slo
+    interval: 30s
+    rules:
+      # ----------------------------------------------------------------
+      # 规则1：检索错误率 > 5%（持续 1 分钟）→ 高优先级
+      # 指标：app_rag_retrieval_total{source,outcome}（P4-01）
+      # 说明：分母用同一时间窗的总量；分母为 0（无流量）时不告警。
+      # ----------------------------------------------------------------
+      - alert: RagRetrievalErrorRateHigh
+        expr: |
+          (
+            sum(rate(app_rag_retrieval_total{outcome!="SUCCESS"}[1m]))
+            /
+            sum(rate(app_rag_retrieval_total[1m]))
+          ) > 0.05
+          and
+          sum(rate(app_rag_retrieval_total[1m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+          component: rag-retrieval
+        annotations:
+          summary: "RAG 检索错误率超过 5%（当前 {{ $value | humanizePercentage }}）"
+          description: "近 1 分钟检索失败占比 {{ $value | humanizePercentage }}。常见根因：Milvus 不可达（看 /actuator/health 的 milvus 项）、BM25 全文索引缺失、重排模型超时。"
+          promql: 'sum(rate(app_rag_retrieval_total{outcome!="SUCCESS"}[1m])) / sum(rate(app_rag_retrieval_total[1m]))'
+          threshold: "> 5%，持续 1min"
+          runbook: "1) GET /actuator/health 看 milvus/ragRetrieval；2) GET /actuator/env-precheck 确认依赖；3) 看 app_rag_retrieval_total 的 source 与 outcome 拆分，定位是 vector 还是 bm25。"
+
+      # ----------------------------------------------------------------
+      # 规则2：死信堆积 > 10（持续 2 分钟）→ 警告
+      # 指标：app_rag_outbox_dead_rows（P4-05 新增 Gauge，扫描周期刷新）
+      # 说明：用 Gauge 而不是"累计 DEAD - 累计 replayed"，后者在自动丢弃介入后必然算错。
+      # ----------------------------------------------------------------
+      - alert: RagOutboxDeadLetterBacklog
+        expr: app_rag_outbox_dead_rows_value > 10
+        for: 2m
+        labels:
+          severity: warning
+          component: rag-history-outbox
+        annotations:
+          summary: "检索历史死信堆积 {{ $value }} 条（阈值 10）"
+          description: "死信会占用存储并在 TTL（默认 7 天）后被自动丢弃。若这批历史仍有价值，请先人工处置再等兜底。"
+          promql: "app_rag_outbox_dead_rows_value"
+          threshold: "> 10 条，持续 2min"
+          runbook: "1) GET /api/rag/outbox/dead?limit=20 看 last_error；2) 可修复则 POST /api/rag/outbox/replay/{id}；3) 确认无价值则 POST /api/rag/outbox/discard/{id}?reason=...；4) 指标 app_rag_outbox_ops_total 应有对应 action。"
+
+      # ----------------------------------------------------------------
+      # 规则3：定时清理任务连续两次失败 → 警告
+      # 指标：app_rag_cron_clean_consecutive_failures{job}（P4-05 新增 Gauge）
+      # 说明：快照清理是日更（0 0 2 * * ?），用"连续失败次数"Gauge 才能准确表达"连续两次"；
+      #       用 increase(fail[24h])>=2 会把"两次间隔很久的偶发失败"误判为连续。
+      # ----------------------------------------------------------------
+      - alert: RagCronCleanConsecutiveFailures
+        expr: app_rag_cron_clean_consecutive_failures_value >= 2
+        for: 1m
+        labels:
+          severity: warning
+          component: rag-cron-clean
+        annotations:
+          summary: "定时清理任务连续失败 {{ $value }} 次（job={{ $labels.job }}）"
+          description: "快照清理或向量死信清理连续失败，通常是数据库连接/磁盘/权限问题；任务本身不会自动恢复，会一直累积失败次数。"
+          promql: "app_rag_cron_clean_consecutive_failures_value"
+          threshold: ">= 2 次，持续 1min"
+          runbook: "1) 看日志关键字：【P4-04】Cron 清理 或 job={{ $labels.job }}；2) 手动触发一次 /api/doc/snapshot/clean/manual 或 /api/vector/dead-letters/clean/run；3) 成功后 Gauge 会自动归零。"

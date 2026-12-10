@@ -1,0 +1,48 @@
+# ===================================================================
+# Milvus standalone 编排文件（企业智能知识库系统 - 阶段5）
+#
+# 特点：**单容器**。官方 docker-compose 是 etcd + MinIO + Milvus 三件套，
+# 这里改用 Milvus 自带的「嵌入式 etcd + 本地文件存储」模式，原因：
+#   1. 本项目的对象存储已经由原生 MinIO（D:\MinIO）承担，向量库自身
+#      不需要再挂一套 MinIO，少两个容器就少三处可能出问题的环节；
+#   2. 学习/演示环境追求"一条命令起来、一条命令停掉"，
+#      三容器编排在小内存机器上很容易因为 etcd 或 MinIO 没起来而假死。
+#
+# 启动：powershell -ExecutionPolicy Bypass -File scripts\start-milvus.ps1
+# 停止：powershell -ExecutionPolicy Bypass -File scripts\stop-milvus.ps1
+#
+# 数据放在**命名卷**而不是 Windows 目录：Milvus 的写入模式是大量小文件随机 IO，
+# Windows 绑定挂载（bind mount）在这种场景下性能很差，用命名卷可以避免
+# "检索莫名其妙变慢"这类问题。查看数据卷位置：docker volume inspect kb_milvus_data
+# ===================================================================
+services:
+  milvus:
+    image: milvusdb/milvus:v2.5.4
+    container_name: kb-milvus
+    command: ["milvus", "run", "standalone"]
+    environment:
+      # 使用嵌入式 etcd，无需独立 etcd 容器
+      ETCD_USE_EMBED: "true"
+      ETCD_DATA_DIR: /var/lib/milvus/etcd
+      ETCD_CONFIG_PATH: /milvus/configs/advanced/etcd.yaml
+      # 使用本地文件存储，无需独立 MinIO 容器
+      COMMON_STORAGETYPE: local
+      LOCALSTORAGE_PATH: /var/lib/milvus/data
+    ports:
+      # gRPC 服务端口，Java SDK 连接此端口
+      - "19530:19530"
+      # 健康检查与指标端口
+      - "9091:9091"
+    volumes:
+      - kb_milvus_data:/var/lib/milvus
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s
+      timeout: 20s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  kb_milvus_data:
+    name: kb_milvus_data

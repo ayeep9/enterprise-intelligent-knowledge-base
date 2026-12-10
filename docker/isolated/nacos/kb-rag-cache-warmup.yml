@@ -1,0 +1,56 @@
+# =============================================================================
+# 【P3-32】知识库高频样本 L1 异步预热配置（Nacos dataId: kb-rag-cache-warmup.yml）
+#
+# 作用：知识库新上线 / 刚更新后，第一批真实查询会全部打穿 L1 直接走检索链路。
+#       由业务显式提交 kbId 后，本链路挑该库历史高频 query 批量重放，把结果写进本地 L1，
+#       让后续真实查询直接命中；预热只填本地 L1，不写 L2、不发失效广播。
+#
+# 生效范围：
+#   只影响 RagCacheWarmupService(ragKbSampleWarmupService) 这一条预热链路，
+#   与 P3-20 的批量预热接口互不影响，也不改变任何查询路径的取数逻辑。
+#
+# 优先级（本项目固定顺序）：
+#   系统环境变量 > Nacos（本文件）> application-{profile}.yml 默认值
+#   ⚠ 所以 docker-compose 里的 KB_RAG_CACHE_WARMUP_* 默认全部注释——一旦注入就会挡掉本文件热更新。
+#
+# 校验规则（非法即拒绝刷新、继续使用上一版快照，并打 WARN + refreshFailCount）：
+#   enable                    —— 总开关，false 时子项不做校验（关掉功能不该被非法子项阻断）
+#   warmupCorePoolSize        —— 1~8
+#   warmupMaxPoolSize         —— 2~16，且不能小于 core
+#   warmupQueueCapacity       —— 10~1000
+#   perKbMaxSampleCount       —— 10~500
+#   perTaskBatchSize          —— 5~50
+#   perQueryTimeoutMs         —— 100~5000
+#   warmupExpireRatio         —— 0.1~1.0
+#
+# 控制台：配置管理 → 配置列表 → 新建（Data ID=kb-rag-cache-warmup.yml, Group=DEFAULT_GROUP, 格式=YAML）
+# 命令行：
+#   curl -X POST "http://<nacos>:8848/nacos/v1/cs/configs" ^
+#     --data-urlencode "dataId=kb-rag-cache-warmup.yml" ^
+#     --data-urlencode "group=DEFAULT_GROUP" ^
+#     --data-urlencode "type=yaml" ^
+#     --data-urlencode "content@kb-rag-cache-warmup.yml"
+#
+# 运维端点（仅只读 + 手动触发，不支持写回 Nacos）：
+#   GET  /actuator/cache-warmup                                   —— 配置 + 线程池 + 任务列表
+#   POST /actuator/cache-warmup/trigger-warmup?kbId=2             —— 手动触发（Content-Type: application/json）
+#   POST /actuator/cache-warmup/cancel-warmup?taskId=<uuid>        —— 取消排队中的任务
+# =============================================================================
+kb:
+  rag:
+    cache-warmup:
+      # 总开关：false=拒绝提交预热（reject-disabled），线程池不初始化、无任何预热指标
+      enable: true
+      # 预热执行线程池（独立线程池，不占业务检索资源）
+      warmup-core-pool-size: 2
+      warmup-max-pool-size: 4
+      # 任务队列长度：满了直接拒绝（reject-queue-full），不阻塞调用方
+      warmup-queue-capacity: 200
+      # 单库预热样本上限：取 kb_rag_query_history 里该库命中次数最高的前 N 条 query
+      per-kb-max-sample-count: 100
+      # 单次分片大小：分片内并发、分片间串行，控制瞬时压力
+      per-task-batch-size: 20
+      # 单条预热查询超时：超时只记失败（timeout），不打断同批其它样本
+      per-query-timeout-ms: 1000
+      # 预热写入 L1 的 TTL 倍率：0.7 表示只保留正常 TTL 的 70%，避免预热数据长期占坑
+      warmup-expire-ratio: 0.7

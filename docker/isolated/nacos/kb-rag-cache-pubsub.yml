@@ -1,0 +1,51 @@
+# =====================================================================
+# 【P3-30】跨实例 L1 缓存失效广播（Redis Pub/Sub）配置样例
+#
+# 用法：
+#   1) Nacos 控制台 → 配置管理 → 新建配置：Data ID = kb-rag-cache-pubsub.yml，
+#      Group = DEFAULT_GROUP，格式 YAML，粘贴本文件正文（去掉顶部注释亦可）；
+#   2) 或用 curl（见下），应用内通过 spring.config.import 的 optional: 方式导入，
+#      配置不存在也不会阻塞启动。
+#
+# 优先级：系统环境变量 > Nacos > application-*.yml 默认值
+#   —— 因此 docker/isolated/docker-compose.yml 里 KB_RAG_CACHE_PUBSUB_* 全部保持注释，
+#      一旦取消注释就会"硬覆盖"本文件的改动，热更新看起来像失效。
+#
+# 与其它配置组的分工（互不覆盖）：
+#   kb.rag.cache.layer          P3-20 分层缓存本体（L1/L2 开关、TTL、容量）
+#   kb.rag.redis.global         P3-23 全链路 Redis 统一超时
+#   kb.rag.redis.write          P3-25 请求级写 pipeline
+#   kb.rag.redis.batch-circuit  P3-26 批量 pipeline 独立熔断
+#   kb.rag.batch-fallback-parallel P3-27 降级有界并发兜底
+#   kb.rag.l2-write-batch       P3-28 L2 缓存回写批量
+#   kb.rag.cache-read-repair    P3-29 L1→L2 读时被动修复
+#   kb.rag.cache-pubsub         P3-30 跨实例 L1 失效广播（本文件）
+#
+# 校验规则（非法值会被拒绝、保留上一版快照并打 WARN）：
+#   enable=false 时子项不校验；
+#   max-listener-thread 1~16；message-decode-timeout-ms 10~5000；
+#   channel-name 非空且长度 ≤ 200。
+#
+# 端点：
+#   GET  /actuator/cache-pubsub                     配置快照 + 订阅状态 + 实例 ID + 收发计数
+#   POST /actuator/cache-pubsub/test-broadcast      发一条测试广播（type / targets）
+#
+# curl 推送：
+#   curl -s -X POST "http://127.0.0.1:28848/nacos/v1/cs/configs" \
+#     --data-urlencode "dataId=kb-rag-cache-pubsub.yml" \
+#     --data-urlencode "group=DEFAULT_GROUP" \
+#     --data-urlencode "content@docker/isolated/nacos/kb-rag-cache-pubsub.yml"
+# =====================================================================
+kb:
+  rag:
+    cache-pubsub:
+      # 总开关：false=不建订阅连接、不广播（行为等价 P3-29）
+      enable: true
+      # 广播通道名：同一集群所有实例必须一致
+      channel-name: kb:rag:cache:invalidate:broadcast
+      # true=不消费自己发出的消息（本地已经清过）
+      local-ignore-self: true
+      # 订阅监听线程数（只做本地 L1 失效，给小值即可）
+      max-listener-thread: 4
+      # 消息解码耗时告警阈值（超过只告警，不丢消息）
+      message-decode-timeout-ms: 200

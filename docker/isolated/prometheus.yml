@@ -1,0 +1,54 @@
+# ===================================================================
+# 【P4-05】隔离栈 Prometheus 抓取 + 告警规则（可选 profile：monitor）
+#
+# 做两件事：
+#   1. 抓 backend 的 /actuator/prometheus；
+#   2. 加载 deploy/observability/alert-rules/ 下的规则，并把触发结果推给 Alertmanager。
+#
+#   - 容器内用服务名 + 容器端口（backend:8080），不走宿主机 18080，
+#     否则会被宿主机端口映射绕一圈，且 down 时错误信息更难懂。
+#   - 保留 6 小时数据：隔离栈只用于联调看板，落盘量无需很大。
+#   - 规则目录以只读方式挂载到 /etc/prometheus/rules（见 docker-compose 的 monitor 段），
+#     新增规则文件不需要重建镜像，`docker compose --profile monitor restart prometheus` 即可生效。
+# ===================================================================
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+      timeout: 10s
+
+scrape_configs:
+  - job_name: kb-backend
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["backend:8080"]
+        labels:
+          stack: rag-dev-isolated
+
+  # Prometheus 自身也抓一下，看板上排查"是业务没数据还是抓取挂了"时有用
+  - job_name: prometheus
+    static_configs:
+      - targets: ["127.0.0.1:9090"]
+
+  # 告警自身也观测：告警规则评估失败/Alertmanager 不可达时要能从 /alerts 页面看出来
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
+
+  # 【P4-07】企业微信转发器自带 exporter：接收/投递/失败/限流丢弃/恢复条数
+  # 这些计数只存在于 relay 进程内存里（无持久化），重启即清零，
+  # 因此看板只能当"近期趋势"看，不能当审计账本。
+  - job_name: wecom-relay
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["wecom-relay:19099"]
+        labels:
+          stack: rag-dev-isolated

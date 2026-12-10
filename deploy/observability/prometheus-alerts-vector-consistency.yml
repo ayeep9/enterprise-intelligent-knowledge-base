@@ -1,0 +1,84 @@
+# ===================================================================
+# Prometheus 告警规则：KB 向量一致性（P2-01 功能 / P2-02 埋点）
+#
+# 抓取端点：GET /actuator/prometheus（已在 SecurityConfig 放行免认证）
+# 抓取配置示例：
+#   scrape_configs:
+#     - job_name: kb-backend
+#       metrics_path: /actuator/prometheus
+#       static_configs:
+#         - targets: ["kb-backend:8081"]
+#
+# 规则评估周期假设：15s~1m（interval 越短，"连续"判定越灵敏）
+# 挂载到 Prometheus：rule_files: [ "/etc/prometheus/rules/*.yml" ]
+# ===================================================================
+groups:
+  - name: kb-vector-consistency
+    rules:
+      # -----------------------------------------------------------------
+      # 告警 1：死信堆积
+      # 待重试死信（status=0）超过 10 条并持续 2 分钟 —— 说明向量删除持续失败，
+      # 或补偿任务本身没有正常执行（补偿失败会退避，堆积代表"补不上"）。
+      # 处理建议：先看 vector_dl_retry_total{result} 分布，再查 kb_vector_delete_dl.error_msg。
+      # -----------------------------------------------------------------
+      - alert: VectorDeadLetterPendingHigh
+        expr: vector_dl_pending_gauge > 10
+        for: 2m
+        labels:
+          severity: warning
+          component: vector
+          p2_item: P2-01
+        annotations:
+          summary: "向量删除死信堆积（{{ $value }} 条待重试）"
+          description: >-
+            待重试死信数量已超过 10 条并持续 2 分钟。说明 Milvus 删除持续失败或补偿任务未生效：
+            请检查 kb_vector_delete_dl 中 status=0 的 error_msg、Milvus 连通性，
+            以及 vector_dl_retry_total{result="fail"} 是否在持续增长。
+          runbook: "docs/p2/p2-02-vector-observability.md#告警处置"
+
+      # -----------------------------------------------------------------
+      # 告警 2：GC 任务持续异常
+      # "连续 3 次增长"实现为：3 分钟窗口内 vector_gc_exception_total 增量 >= 3。
+      # 假设评估周期为 1m，等价于连续 3 个周期各出现一次异常；
+      # 若把评估周期调成 15s，请把窗口同步调成 45s 以免误判/漏判。
+      # -----------------------------------------------------------------
+      - alert: VectorGcRepeatedlyFailing
+        expr: increase(vector_gc_exception_total[3m]) >= 3
+        for: 0m
+        labels:
+          severity: critical
+          component: vector
+          p2_item: P2-01
+        annotations:
+          summary: "向量垃圾回收连续异常（3 分钟内 {{ $value }} 次）"
+          description: >-
+            GC 任务连续多轮抛异常，孤儿向量将无法被清理。常见原因：MySQL 不可用/慢查询、
+            Milvus 连接异常、chunk 表数据异常。异常本身按原样抛出（埋点不吞异常），
+            应用日志中可检索「向量垃圾回收执行异常」定位堆栈。
+          runbook: "docs/p2/p2-02-vector-observability.md#告警处置"
+
+      # -----------------------------------------------------------------
+      # 告警 3：向量删除故障
+      # 成功率 = success / 全部结果，低于 90% 并持续 1 分钟。
+      # 分母为 0 时（无删除流量）用 and 抑制，避免"无流量"被误判为故障。
+      # -----------------------------------------------------------------
+      - alert: VectorDeleteSuccessRateLow
+        expr: >-
+          (
+            sum(rate(vector_delete_total{result="success"}[1m]))
+            / clamp_min(sum(rate(vector_delete_total[1m])), 0.0001)
+          ) < 0.9
+          and
+          sum(rate(vector_delete_total[1m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+          component: vector
+          p2_item: P2-01
+        annotations:
+          summary: "向量删除成功率低于 90%（当前 {{ $value | humanizePercentage }}）"
+          description: >-
+            Milvus 删除失败比例过高。若同时 vector_delete_total{result="enter_dl"} 在增长，
+            说明失败已被死信接住、等待补偿（可短暂观察）；若 enter_dl 不增长，
+            说明失败发生在死信写入之前（例如数据库不可用），需要立即介入。
+          runbook: "docs/p2/p2-02-vector-observability.md#告警处置"

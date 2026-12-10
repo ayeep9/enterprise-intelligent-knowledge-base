@@ -1,0 +1,43 @@
+# =============================================================
+# RAG 请求级写 pipeline 配置（P3-25）
+# dataId: kb-rag-redis-write.yml    group: DEFAULT_GROUP    type: yaml
+#
+# 用法：
+#   1) Nacos 控制台 → 配置管理 → 新建配置 → 填入上面的 dataId/group，粘正文；
+#   2) 或 curl 推送（隔离环境）：
+#      curl -X POST 'http://127.0.0.1:28848/nacos/v1/cs/configs' \
+#           -d 'dataId=kb-rag-redis-write.yml' -d 'group=DEFAULT_GROUP' -d 'type=yaml' \
+#           --data-urlencode 'content@docker/isolated/nacos/kb-rag-redis-write.yml'
+#
+# 优先级：系统环境变量 > 本文件（Nacos） > application-*.yml 默认值
+#   - compose 里 KB_RAG_REDIS_WRITE_* 全部注释，就是为了不让 env 挡掉本文件的热更新；
+#   - 只在 application-*.yml 里出现的键，Nacos 不推就沿用本地默认值。
+#
+# 与 P3-24（读预取 kb.rag.redis.batch）完全正交：
+#   - 读侧解决"同一请求反复读同几份配置"，写侧解决"同一请求零散写很多小值"；
+#   - 两个开关互不影响，可以只开其一。
+#
+# 校验规则（非法则整组拒绝、保留上一版，日志 WARN + refreshFailCount 递增）：
+#   - write-batch-threshold ∈ [1, 500]
+#   - max-write-batch-size ∈ [1, 1000] 且 >= write-batch-threshold
+#   - write-flush-delay-nanos ∈ [0, 5e9]
+#   - write-exclude-keys 最多 200 项、单项 <= 200 字符
+#   - 总开关为 false 时子项留脏值不会报错（先关再清是常规运维顺序）
+# =============================================================
+kb:
+  rag:
+    redis:
+      write:
+        # 总开关：false=完全退回 P3-24 行为（每次写各自单条提交、各自超时）
+        enable-write-pipeline: true
+        # 自动刷写阈值：队列攒够这么多条立即提交一次
+        write-batch-threshold: 2
+        # 单批上限：达到该值强制提前提交（必须 >= 阈值）
+        max-write-batch-size: 15
+        # 刷写等待预算（纳秒），与全局超时协同
+        write-flush-delay-nanos: 50000
+        # 排除前缀：命中即退回单条写
+        # 默认排除分层缓存（kb:rag:cache）——缓存写入必须立即可见，
+        # 延迟到请求结束提交会让同一请求内的"写后读"拿到旧值
+        write-exclude-keys:
+          - kb:rag:cache

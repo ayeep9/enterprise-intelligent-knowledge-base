@@ -1,0 +1,61 @@
+# =====================================================================
+# 【P3-31】L1 缓存知识库反向索引配置样例（kbId -> 缓存 key，进程内）
+#
+# 用法：
+#   1) Nacos 控制台 → 配置管理 → 新建配置：Data ID = kb-rag-cache-kb-index.yml，
+#      Group = DEFAULT_GROUP，格式 YAML，粘贴本文件正文（去掉顶部注释亦可）；
+#   2) 或用 curl（见下）。应用内通过 spring.config.import 的 optional: 方式导入，
+#      配置不存在也不会阻塞启动。
+#
+# 优先级：系统环境变量 > Nacos > application-*.yml 默认值
+#   —— 因此 docker/isolated/docker-compose.yml 里 KB_RAG_CACHE_KB_INDEX_* 全部保持注释，
+#      一旦取消注释就会"硬覆盖"本文件的改动，热更新看起来像失效。
+#
+# 作用与边界：
+#   * 只影响「收到 P3-30 的 KB_ID 广播后，本地 L1 怎么清」这一条链路：
+#       - 关闭：整实例 L1 全清（P3-30 行为，粒度粗，容易引发批量回源尖峰）；
+#       - 开启：只清该 kbId 映射到的 key，其它知识库的 L1 保留。
+#   * 索引只存在进程内存，不写 Redis、不写数据库、不跨实例同步；实例重启即丢，随新查询自动重建。
+#   * 索引只是"辅助查找结构"：key 是否真的存在永远以 L1 Caffeine 为准，
+#     过期/被淘汰的残留条目由后台探测任务按 index-cleanup-interval-ms 摘除。
+#   * 不改变消息结构、序列化方式与广播通道（仍是 P3-30 那一套）。
+#
+# 与其它配置组的分工（互不覆盖）：
+#   kb.rag.cache.layer              P3-20 分层缓存本体（L1/L2 开关、TTL、容量）
+#   kb.rag.redis.global             P3-23 全链路 Redis 统一超时
+#   kb.rag.redis.write              P3-25 请求级写 pipeline
+#   kb.rag.redis.batch-circuit      P3-26 批量 pipeline 独立熔断
+#   kb.rag.batch-fallback-parallel  P3-27 降级有界并发兜底
+#   kb.rag.l2-write-batch           P3-28 L2 缓存回写批量
+#   kb.rag.cache-read-repair        P3-29 L1→L2 读时被动修复
+#   kb.rag.cache-pubsub             P3-30 跨实例 L1 失效广播（消息来源）
+#   kb.rag.cache-kb-index           P3-31 知识库反向索引（本文件）
+#
+# 校验规则（非法值会被拒绝、保留上一版快照并打 WARN）：
+#   enable=false 时子项不校验；
+#   index-max-entry-per-kb 100~20000；index-total-max-size 1000~200000；
+#   index-cleanup-interval-ms 5000~300000；
+#   跨字段：index-total-max-size 不能小于 index-max-entry-per-kb。
+#
+# 端点（复用 redis 端点组下的独立分组）：
+#   GET  /actuator/cache-kb-index                    配置快照 + 索引规模 + 超限/僵尸清理统计
+#   POST /actuator/cache-kb-index/test-evict-kb      指定 kbId 触发一次按库失效（验证链路用）
+#   POST /actuator/cache-kb-index/reset              重置索引统计
+#
+# curl 推送：
+#   curl -s -X POST "http://127.0.0.1:28848/nacos/v1/cs/configs" \
+#     --data-urlencode "dataId=kb-rag-cache-kb-index.yml" \
+#     --data-urlencode "group=DEFAULT_GROUP" \
+#     --data-urlencode "content@docker/isolated/nacos/kb-rag-cache-kb-index.yml"
+# =====================================================================
+kb:
+  rag:
+    cache-kb-index:
+      # 总开关：默认开启便于控制台直接验证；生产建议确认内存预算后再开
+      enable: true
+      # 单个知识库下的索引 key 上限（超限按最久未访问淘汰）
+      index-max-entry-per-kb: 5000
+      # 全局索引 key 上限（不能小于单库上限）
+      index-total-max-size: 50000
+      # 后台僵尸清理探测周期（内部按时间差判断，改值下一轮生效）
+      index-cleanup-interval-ms: 30000

@@ -1,0 +1,10 @@
+# ===================================================================
+# 【E-06】启动期环境健康预检监听器
+#
+# 为什么必须走 spring.factories 而不是 @Component：
+#   ApplicationPreparedEvent 在容器 refresh() 之前发布，此时 @Component 监听器
+#   还没被识别；只有由 SpringApplication 在启动早期从本文件实例化的监听器
+#   才能收到该事件。详见 ApplicationStartupHealthPreChecker 类注释。
+# ===================================================================
+org.springframework.context.ApplicationListener=\
+com.enterprise.kb.common.env.ApplicationStartupHealthPreChecker

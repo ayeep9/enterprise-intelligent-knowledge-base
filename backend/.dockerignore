@@ -1,0 +1,9 @@
+# 构建上下文排除项
+# ★ 关键：application-local.yml 里有本机数据库/MinIO 凭据，
+#   虽然被 .gitignore 排除，但它确实存在于工作区，必须显式排除，避免凭据被打进镜像
+src/main/resources/application-local.yml
+target/
+logs/
+*.log
+.idea/
+*.iml

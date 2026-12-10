@@ -1,0 +1,44 @@
+# =====================================================================================
+# 【P3-29】分层缓存读时被动修复配置（dataId: kb-rag-cache-read-repair.yml）
+#
+# 作用：读命中 L1（Caffeine）但 L2（Redis）里该 key 已经不存在或 TTL 过期时，
+#       以 L1 的值为准「单向」补写 L2，填补"L1 还在、L2 先没了"的窗口。
+#       —— 绝不反向覆盖 L1，也不主动清理任何一侧的数据。
+#
+# 用法：
+#   控制台：Nacos → 配置管理 → 新建，dataId=kb-rag-cache-read-repair.yml，group=DEFAULT_GROUP
+#   curl  ：curl -X POST 'http://<nacos>:8848/nacos/v1/cs/configs' \
+#             -d 'dataId=kb-rag-cache-read-repair.yml' -d 'group=DEFAULT_GROUP' \
+#             --data-urlencode 'content@kb-rag-cache-read-repair.yml'
+#
+# 优先级：系统环境变量 > Nacos（本文件）> application-*.yml 默认值
+#         —— 所以隔离编排里的 KB_RAG_CACHE_READ_REPAIR_* 默认是注释态，
+#            一旦注入就会挡掉本文件的热更新。
+#
+# 校验规则（非法值整块拒绝，沿用上一版快照并打 WARN）：
+#   enable                 true/false
+#   repairAsync            true/false
+#   repairBatchMax         1 ~ 200
+#   repairFlushThresholdMs 0 ~ 600000（0 表示只在请求结束时刷出）
+#   —— 总开关 enable=false 时不校验子项（关掉的功能不该因残留子项写错而拦住启动）
+#
+# 与其它配置组的分工：
+#   kb.rag.redis.global         全链路 Redis 单次操作超时（P3-23）
+#   kb.rag.redis.batch          读预取合并（P3-24）
+#   kb.rag.redis.write          检索留痕等业务写合并（P3-25）
+#   kb.rag.redis.batch-circuit  读写批量出口的独立熔断（P3-26）
+#   kb.rag.batch-fallback-parallel  批量熔断打开后的并发兜底（P3-27）
+#   kb.rag.l2-write-batch       分层缓存 L2 回写合并（P3-28）
+#   kb.rag.cache-read-repair    本文件：L1 命中但 L2 缺失时的单向补写（P3-29）
+# =====================================================================================
+kb:
+  rag:
+    cache-read-repair:
+      # 总开关：false=读链路与 P3-28 完全一致（不探测 L2、不补写）
+      enable: true
+      # true=入队后随请求结束（或下面的阈值）刷出；false=本请求内立刻刷出
+      repair-async: true
+      # 单请求修复条数上限：防止 Redis 抖动时一条查询连带刷出上百条补写
+      repair-batch-max: 8
+      # 首条修复等待超过该毫秒数就提前刷出（长请求不必等到请求结束）
+      repair-flush-threshold-ms: 300

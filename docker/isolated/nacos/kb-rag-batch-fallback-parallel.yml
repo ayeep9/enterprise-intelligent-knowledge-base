@@ -1,0 +1,65 @@
+# ============================================================================
+# 【P3-27】批量熔断降级「逐条有界并发兜底」——独立 Nacos 配置
+# dataId: kb-rag-batch-fallback-parallel.yml     group: DEFAULT_GROUP
+#
+# 作用：P3-26 在批量熔断打开后把整批命令拆成"一条接一条"串行执行，
+#       一次请求 6 条读 + N 条写、每条都吃满 P3-23 的单条超时（默认 300ms）时，
+#       降级本身就成了长尾来源（6 × 300ms ≈ 1.8s 起步）。
+#       本配置把这一批交给独立的有界线程池 + 信号量并发执行，
+#       用少量并发把串行等待压成一到两轮，同时不允许瞬间大量降级请求打满连接池。
+#
+# 生效范围（只此一处）：批量熔断打开后的逐条降级分支。
+#   - 正常批量通路（MGET 预取 / pipeline 提交）完全不经此池；
+#   - 串行语义、返回条数、P3-22 单命令熔断窗口、P3-26 批量熔断窗口都不变；
+#   - 线程池满 / 信号量耗尽时自动回退串行，并打 FALLBACK_TO_SEQUENTIAL 日志。
+#
+# 优先级：系统环境变量 > Nacos（本文件）> application-*.yml 默认值
+#   compose 里对应的 KB_RAG_BATCH_FALLBACK_PARALLEL_* 默认是注释态——一旦取消注释，
+#   环境变量就会压过本文件，控制台改参数将不再生效。
+#
+# 校验规则（非法值整份拒绝、保留上一版快照，只打 WARN 不阻断业务）：
+#   enable                false/true
+#   core-pool-size        1~64，且必须 <= max-pool-size
+#   max-pool-size         1~128
+#   queue-capacity        0~10000（0 表示不排队，超出即拒绝并回退串行）
+#   await-termination-seconds 1~120
+#   permit-max-concurrent 1~128，且必须 <= max-pool-size
+#   wrap-task-timeout     false/true（单条任务截止时间复用 P3-23 的 default-op-timeout-ms）
+#
+# 控制台操作：Nacos 控制台 → 配置管理 → 新建/编辑
+#   Data ID: kb-rag-batch-fallback-parallel.yml
+#   Group:   DEFAULT_GROUP
+#   格式:    YAML
+#
+# curl 操作：
+#   curl -X POST "http://127.0.0.1:28848/nacos/v1/cs/configs" \
+#        -d "dataId=kb-rag-batch-fallback-parallel.yml&group=DEFAULT_GROUP&type=yaml" \
+#        --data-urlencode "content@docker/isolated/nacos/kb-rag-batch-fallback-parallel.yml"
+#   删除（测试后务必清理）：
+#   curl -X DELETE "http://127.0.0.1:28848/nacos/v1/cs/configs?dataId=kb-rag-batch-fallback-parallel.yml&group=DEFAULT_GROUP"
+#
+# 查看生效快照：
+#   curl -H "Authorization: Bearer <token>" http://127.0.0.1:18080/actuator/redis/batch-fallback-parallel
+# 重置统计并重建线程池：
+#   curl -X POST -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+#        -d '{"reason":"manual"}' http://127.0.0.1:18080/actuator/redis/batch-fallback-parallel/reset
+# ============================================================================
+kb:
+  rag:
+    batch-fallback-parallel:
+      # 总开关：false = 保持 P3-26 的串行逐条降级（默认值，等价旧行为）
+      enable: true
+      # 核心线程数（1~64，且 <= max-pool-size）
+      core-pool-size: 4
+      # 最大线程数（1~128）
+      max-pool-size: 16
+      # 队列容量（0~10000）
+      queue-capacity: 256
+      # 优雅关闭 / 等待批次结束的最长秒数（1~120）
+      await-termination-seconds: 5
+      # 并发硬上限（信号量，1~128，且 <= max-pool-size）
+      # 经验值：取连接池上限的一半左右；越大越容易打满 Lettuce 连接，
+      # 越小则在故障期越容易触发"信号量耗尽 → 回退串行"
+      permit-max-concurrent: 8
+      # 是否给单条任务加截止时间（复用 P3-23 的 default-op-timeout-ms）
+      wrap-task-timeout: true

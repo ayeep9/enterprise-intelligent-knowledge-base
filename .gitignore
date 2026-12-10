@@ -1,0 +1,93 @@
+# ===================================================================
+# 企业智能知识库系统 - 忽略规则
+# ===================================================================
+
+# ---------- Java / Maven ----------
+backend/target/
+backend/*/target/
+backend/logs/
+*.class
+*.jar
+*.war
+!**/src/main/**/*.jar
+!maven-wrapper.jar
+*.log
+
+# ---------- Node / 前端 ----------
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+frontend/.vite/
+node_modules/
+dist/
+.pnpm-store/
+
+# ---------- 环境变量与本地私有配置（模板文件需要入库，真实凭据不入库） ----------
+.env.local
+.env.*.local
+*.local
+# 数据库账号密码等本地私有配置，禁止入库
+backend/src/main/resources/application-local.yml
+application-local.yml
+
+# ---------- IDE ----------
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+*.swp
+*.swo
+
+# ---------- 操作系统 ----------
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# ---------- 运行时数据（MinIO 本地数据、日志、临时文件） ----------
+data/
+minio-data/
+uploads/
+tmp/
+temp/
+
+# ---------- 测试与覆盖率报告 ----------
+**/target/surefire-reports/
+**/target/failsafe-reports/
+coverage/
+.nyc_output/
+
+# ---------- 其他 ----------
+*.tmp
+*.bak
+
+# 部署环境变量（含密码，不入库；模板为 deploy/.env.example）
+deploy/.env
+# 隔离环境变量（含密码，不入库；模板为 docker/isolated/.env.example）
+docker/isolated/.env
+
+# ---------- 测试报告 / 证据包 / 临时令牌（内部测试产物，禁止入库） ----------
+T-series-test-docs/
+T-*-*.md
+evidence/
+*.token
+admin.token
+viewer.token
+app-*.log
+app-*.err
+app-*.pid
+fast-test*.log
+ci-*.log
+model-test*.log
+
+# ---------- Python 缓存 ----------
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# ---------- 本地环境脚本与临时文件 ----------
+*.ps1.bak
+tempcls/
+temp/
+

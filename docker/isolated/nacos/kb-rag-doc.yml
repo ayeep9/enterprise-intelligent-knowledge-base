@@ -1,0 +1,21 @@
+# ------------------------------------------------------------------
+# 【E-03】接口文档开关（Nacos dataId: kb-rag-doc.yml）
+# ------------------------------------------------------------------
+# 用途：控制 Swagger UI / OpenAPI JSON 的可访问性，支持热刷新（无需重启）
+# 优先级：系统环境变量 > Nacos > application-*.yml 默认值
+#   —— 因此 docker/isolated/docker-compose.yml 里的 KB_RAG_DOC_* 默认保持注释，
+#      一旦注入就会压住本文件，导致控制台改配置不生效
+#
+# 推送示例：
+#   curl -X POST "http://127.0.0.1:28848/nacos/v1/cs/configs" \
+#     --data-urlencode "dataId=kb-rag-doc.yml" --data-urlencode "group=DEFAULT_GROUP" \
+#     --data-urlencode "content@docker/isolated/nacos/kb-rag-doc.yml"
+#
+# 校验：两项均为布尔；生产建议 enabled=false（避免接口清单泄露）
+kb:
+  rag:
+    doc:
+      # 关闭后 /v3/api-docs 与 /swagger-ui/** 直接返回 404（E-01：code=10003）
+      enabled: true
+      # 未登录访问文档返回 401（E-01：code=20001），与业务接口鉴权一致
+      require-auth: true

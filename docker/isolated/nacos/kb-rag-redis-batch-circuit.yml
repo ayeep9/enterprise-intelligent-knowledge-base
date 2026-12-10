@@ -1,0 +1,46 @@
+# =============================================================
+# 读写批量 pipeline 熔断联动配置（P3-26）
+# dataId: kb-rag-redis-batch-circuit.yml    group: DEFAULT_GROUP    type: yaml
+#
+# 用法：
+#   1) Nacos 控制台 → 配置管理 → 新建配置 → 填入上面的 dataId/group，粘正文；
+#   2) 或 curl 推送（隔离环境）：
+#      curl -X POST 'http://127.0.0.1:28848/nacos/v1/cs/configs' \
+#           -d 'dataId=kb-rag-redis-batch-circuit.yml' -d 'group=DEFAULT_GROUP' -d 'type=yaml' \
+#           --data-urlencode 'content@docker/isolated/nacos/kb-rag-redis-batch-circuit.yml'
+#
+# 优先级：系统环境变量 > 本文件（Nacos） > application-*.yml 默认值
+#   - compose 里 KB_RAG_REDIS_BATCH_CIRCUIT_* 全部注释，就是为了不让 env 挡掉本文件的热更新；
+#
+# 与其它配置组的关系（四组互不覆盖，各管一段）：
+#   - kb.rag.redis.global（P3-23）：单条 Redis 操作的超时阈值；
+#   - kb.rag.redis.batch（P3-24）：读预取是否合并、合并阈值；
+#   - kb.rag.redis.write（P3-25）：写 pipeline 是否攒批、攒批阈值；
+#   - kb.rag.redis.batch-circuit（P3-26，本文件）：<b>批量提交</b>失败多少次后停止组装批量。
+#
+# 与 P3-22 缓存/单命令熔断的隔离关系：
+#   - 本组只统计"批量提交（MGET / executePipelined）"的失败，独立滑动窗口；
+#   - 不会累加 P3-22 的 consecutiveFailures，也不会因为一次批量失败打开单命令熔断；
+#   - 批量熔断打开后，读写批量降级为逐条执行，单条依旧走 P3-22 的窗口与阈值。
+#
+# 校验规则（非法则整组拒绝、保留上一版，日志 WARN + refreshFailCount 递增）：
+#   - batch-fail-threshold ∈ [1, 100]
+#   - batch-window-seconds ∈ [1, 600]
+#   - batch-open-timeout-seconds ∈ [1, 3600]
+#   - batch-half-open-test-count ∈ [1, 50] 且 <= batch-fail-threshold
+#   - 总开关为 false 时子项留脏值不会报错（先关再清是常规运维顺序）
+# =============================================================
+kb:
+  rag:
+    redis:
+      batch-circuit:
+        # 联动总开关：false=批量提交完全不参与熔断，退回 P3-25 行为（批量失败只打指标不熔断）
+        enable-batch-circuit-link: true
+        # 窗口内批量失败达到该次数即打开批量熔断
+        batch-fail-threshold: 3
+        # 失败统计滑动窗口（秒）：窗口外的失败不计入，避免历史故障长期压着熔断
+        batch-window-seconds: 10
+        # 打开后等待多久进入半开试探（秒）：太短会持续打到故障 Redis，太长则恢复慢
+        batch-open-timeout-seconds: 30
+        # 半开放行的测试批次数（<= batch-fail-threshold）：连续成功这么多次才闭合
+        batch-half-open-test-count: 2

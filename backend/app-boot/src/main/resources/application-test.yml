@@ -1,0 +1,45 @@
+# ===================================================================
+# 【E-06】测试 profile（test）
+#
+# 激活方式：-Dspring.profiles.active=test 或在测试类上 @ActiveProfiles("test")
+#
+# 定位：单元测试 / 集成测试的"最小副作用"配置。
+#   - 不做环境预检（测试里依赖经常只起一部分，预检会把单测拖死）；
+#   - 不执行数据库迁移（测试库由 IT 准备或复用 dev 库，迁移会改结构）；
+#   - 关闭文档端点与定时任务，减少噪声与偶发失败。
+#
+# ★ 存量测试的兼容约定：application.yml 里 `spring.profiles.active: dev` 仍是默认值，
+#   所以现有 1084 个 UT / 486 个 IT 的激活 profile 不变；test profile 是**可选**的，
+#   新写的纯单元测试可以直接用，不需要修改任何存量测试。
+# ===================================================================
+spring:
+  main:
+    banner-mode: off
+  # ★ test profile 自身不重复声明中间件连接（那是 dev 的职责），而是显式"继承" dev 的连接配置，
+  #   再由本文件覆盖测试专属开关（预检关、迁移关、文档关）。
+  #   背景：@ActiveProfiles("test") 会替换掉 application.yml 的 spring.profiles.active=dev，
+  #   若不继承，测试上下文会因为"没有 datasource.url"而启动失败（Failed to determine a suitable driver class）。
+  config:
+    import: optional:classpath:application-dev.yml
+
+app:
+  env:
+    health-check:
+      enabled: false
+  migration:
+    enabled: false
+
+kb:
+  rag:
+    doc:
+      # 测试不暴露接口文档端点
+      enabled: false
+  parse:
+    task:
+      # 测试环境不启动解析任务轮询（与 test/resources/application.properties 口径一致）
+      enabled: false
+
+logging:
+  level:
+    root: warn
+    com.enterprise.kb: info

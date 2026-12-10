@@ -1,0 +1,588 @@
+# ===================================================================
+# 独立隔离 Docker 环境（isolated profile）
+#
+# 激活方式：
+#   容器内  : SPRING_PROFILES_ACTIVE=isolated（见 docker/isolated/docker-compose.yml）
+#   宿主机  : java -jar kb-backend-*.jar --spring.profiles.active=isolated
+#             mvn -o spring-boot:run -Dspring-boot.run.profiles=isolated
+#
+# 与其它 profile 的关系（互不破坏）：
+#   application.yml          主配置，默认 spring.profiles.active=dev
+#   application-dev.yml      本地开发（localhost / 127.0.0.1），**本阶段零改动**
+#   application-docker.yml   阶段10 的 kb-stack 部署（kb-* 前缀实例）
+#   application-local.yml    私有凭据（不入库，被 application.yml optional 导入）
+#   本文件                    隔离实例：全部指向 rag-dev-* 独立实例
+#
+# 为什么所有连接串都写成 ${ENV:默认值}：
+#   1) 容器内由 compose 注入服务名（mysql / redis / milvus / minio）；
+#   2) 宿主机直接跑 jar 时用默认值（127.0.0.1 + 隔离端口），无需额外配置；
+#   3) 与 application-docker.yml 的写法保持同一套心智模型。
+#
+# ★ 注意：application-local.yml 会被 application.yml 以 optional 方式导入，
+#   其中 kb.minio.endpoint 指向原生 MinIO(9000)。profile 专属文件的优先级高于
+#   被导入的普通配置，所以这里显式覆盖 kb.storage.* 与 kb.minio.*，
+#   保证 isolated 永远不会连到旧环境的对象存储。
+# ===================================================================
+
+server:
+  port: 8080
+
+spring:
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${RAG_DEV_DB_HOST:127.0.0.1}:${RAG_DEV_DB_PORT:13307}/${RAG_DEV_DB_NAME:kb_db}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true
+    username: ${SPRING_DATASOURCE_USERNAME:ragdev}
+    password: ${SPRING_DATASOURCE_PASSWORD:change_me_db_password}
+    hikari:
+      pool-name: KbHikariPoolIsolated
+      # 隔离环境是单机开发实例，连接池比生产小一号，避免与旧环境抢 MySQL 连接数
+      minimum-idle: 2
+      maximum-pool-size: 10
+      connection-timeout: 30000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+
+  # Nacos 配置中心：隔离栈内独立实例（容器名 rag-dev-nacos），
+  #   绝不与其它业务共用 Nacos。所有连接参数走 .env 透传。
+  #   optional: 前缀 = Nacos 未启动/不可达时只告警，本地 yml 继续兜底。
+  config:
+    import: optional:nacos:${KB_RAG_NACOS_DATA_ID:kb-rag-rerank.yml},optional:nacos:${KB_RAG_NACOS_ROUTE_DATA_ID:kb-rag-route.yml},optional:nacos:${KB_RAG_NACOS_CACHE_DATA_ID:kb-rag-cache.yml},optional:nacos:${KB_RAG_NACOS_REDIS_GLOBAL_DATA_ID:kb-rag-redis-global.yml},optional:nacos:${KB_RAG_NACOS_REDIS_BATCH_DATA_ID:kb-rag-redis-batch.yml},optional:nacos:${KB_RAG_NACOS_REDIS_WRITE_DATA_ID:kb-rag-redis-write.yml},optional:nacos:${KB_RAG_NACOS_REDIS_BATCH_CIRCUIT_DATA_ID:kb-rag-redis-batch-circuit.yml},optional:nacos:${KB_RAG_NACOS_BATCH_FALLBACK_PARALLEL_DATA_ID:kb-rag-batch-fallback-parallel.yml},optional:nacos:${KB_RAG_NACOS_L2_WRITE_BATCH_DATA_ID:kb-rag-l2-write-batch.yml},optional:nacos:${KB_RAG_NACOS_CACHE_READ_REPAIR_DATA_ID:kb-rag-cache-read-repair.yml},optional:nacos:${KB_RAG_NACOS_CACHE_PUBSUB_DATA_ID:kb-rag-cache-pubsub.yml},optional:nacos:${KB_RAG_NACOS_CACHE_KB_INDEX_DATA_ID:kb-rag-cache-kb-index.yml},optional:nacos:${KB_RAG_NACOS_CACHE_WARMUP_DATA_ID:kb-rag-cache-warmup.yml},optional:nacos:${KB_RAG_NACOS_CACHE_WARMUP_CLUSTER_DATA_ID:kb-rag-cache-warmup-cluster.yml},optional:nacos:${KB_RAG_NACOS_DOC_DATA_ID:kb-rag-doc.yml},optional:nacos:${KB_RAG_NACOS_TRACING_DATA_ID:kb-rag-tracing.yml}
+  cloud:
+    nacos:
+      config:
+        server-addr: ${KB_RAG_NACOS_SERVER_ADDR:nacos:8848}
+        # 隔离环境用独立命名空间，避免与 dev/生产配置互相污染
+        namespace: ${KB_RAG_NACOS_NAMESPACE:}
+        group: ${KB_RAG_NACOS_GROUP:DEFAULT_GROUP}
+        username: ${KB_RAG_NACOS_USERNAME:}
+        password: ${KB_RAG_NACOS_PASSWORD:}
+        file-extension: yml
+        refresh-enabled: true
+        # 【E-05】fail-fast / import-check / compatibility-verifier 统一在 application.yml 声明，
+        #   本文件不再重复，避免三套 profile 漂移。
+
+  data:
+    redis:
+      host: ${RAG_DEV_REDIS_HOST:127.0.0.1}
+      port: ${RAG_DEV_REDIS_PORT:16380}
+      database: 0
+      # 隔离实例启用了 requirepass（旧环境无密码），两者互不干扰
+      password: ${RAG_DEV_REDIS_PASSWORD:change_me_redis_password}
+      timeout: 1s
+      connect-timeout: 1s
+      lettuce:
+        shutdown-timeout: 200ms
+
+kb:
+  app:
+    stage: 阶段13-独立Docker环境隔离
+  cors:
+    # 隔离环境用于本机前后端联调（前端 5173 / 后端 18080），放行任意来源
+    allowed-origin-patterns: "*"
+  # Embedding：默认 hashing（离线可用），需要真实语义向量时用环境变量切 dashscope
+  embedding:
+    provider: ${KB_EMBEDDING_PROVIDER:hashing}
+    api-key: ${KB_EMBEDDING_API_KEY:}
+  # Agent：默认 local（离线模拟）
+  agent:
+    mode: ${KB_AGENT_MODE:local}
+    api-key: ${KB_AGENT_API_KEY:}
+  # Milvus：隔离实例（宿主机 19532 / 容器内 milvus:19530）
+  milvus:
+    host: ${RAG_DEV_MILVUS_HOST:127.0.0.1}
+    port: ${RAG_DEV_MILVUS_PORT:19532}
+    # 默认走 onnx-bge-m3（BGE 量化版 512 维），集合维度在建集合时由
+    # EmbeddingClient.dimension() 决定，所以隔离栈默认用独立集合 kb_chunk_onnx，
+    # 避免和 1024 维的 kb_chunk（hashing / 百炼）撞"vector dimension mismatch"。
+    # 切回 1024 维模型时把这里改回 kb_chunk（或另建集合再重新向量化）。
+    collection-name: ${RAG_DEV_MILVUS_COLLECTION:kb_chunk_onnx}
+  # 对象存储：显式覆盖 storage 新键 + minio 旧键（防止回落到 application-local.yml 的原生 MinIO）
+  storage:
+    type: ${KB_STORAGE_TYPE:minio}
+    endpoint: ${RAG_DEV_MINIO_ENDPOINT:http://127.0.0.1:19002}
+    access-key: ${RAG_DEV_MINIO_ACCESS_KEY:change_me_minio_user}
+    secret-key: ${RAG_DEV_MINIO_SECRET_KEY:change_me_minio_password}
+    bucket: ${RAG_DEV_MINIO_BUCKET:kb-documents}
+  minio:
+    endpoint: ${RAG_DEV_MINIO_ENDPOINT:http://127.0.0.1:19002}
+    access-key: ${RAG_DEV_MINIO_ACCESS_KEY:change_me_minio_user}
+    secret-key: ${RAG_DEV_MINIO_SECRET_KEY:change_me_minio_password}
+    bucket: ${RAG_DEV_MINIO_BUCKET:kb-documents}
+  # 检索链路分段埋点与慢查询统计（与 application-dev.yml 同口径；
+  #   只打点/日志/内存统计：不接告警、不限流降级、不建表）
+  rag:
+    # 【E-03】接口文档（Nacos 可热刷新）：隔离环境默认开启，生产建议关闭
+    doc:
+      enabled: ${KB_RAG_DOC_ENABLED:true}
+      require-auth: ${KB_RAG_DOC_REQUIRE_AUTH:true}
+
+    slow:
+      enabled: true
+      # 全局慢查询阈值（毫秒）：总耗时严格大于该值判定为慢查询（单库可用 Redis 覆盖）
+      threshold-ms: ${KB_RAG_SLOW_THRESHOLD_MS:1000}
+      # 慢查询统计接口默认 TopN
+      top-n: 10
+      # 结构化日志中 query 最大保留长度（超出截断，不打印完整长明文）
+      query-max-length: 200
+      # 是否输出结构化 JSON 日志（慢查询 INFO，其余 DEBUG）
+      log-enabled: true
+
+    # 检索历史导出（与 dev 同口径；桶名独立为 kb-rag-export-isolated，
+    #   两套环境即便共用一台 MinIO 也不会互相覆盖导出文件）
+    export:
+      enabled: true
+      max-rows: 1000
+      bucket: ${KB_RAG_EXPORT_BUCKET:kb-rag-export-isolated}
+      retention-hours: 72
+      clean-cron: "0 17 * * * ?"
+      clean-batch-size: 500
+      max-range-days: 90
+      default-range-days: 7
+      query-max-length: 200
+      file-name-trace-length: 12
+
+    # 混合检索（与 dev 同口径；默认关闭，保证隔离环境行为可预期）
+    #   开关、权重、超时均可用环境变量覆盖，便于在容器里做 A/B 验证
+    hybrid:
+      enabled: ${KB_RAG_HYBRID_ENABLED:false}
+      mode: ${KB_RAG_HYBRID_MODE:vector_only}
+      vector-enabled: ${KB_RAG_HYBRID_VECTOR_ENABLED:true}
+      bm25-enabled: ${KB_RAG_HYBRID_BM25_ENABLED:true}
+      vector-weight: ${KB_RAG_HYBRID_VECTOR_WEIGHT:1.0}
+      bm25-weight: ${KB_RAG_HYBRID_BM25_WEIGHT:1.0}
+      rrf-k: ${KB_RAG_HYBRID_RRF_K:60}
+      timeout-ms: ${KB_RAG_HYBRID_TIMEOUT_MS:800}
+      bm25-min-query-length: ${KB_RAG_HYBRID_BM25_MIN_QUERY_LENGTH:2}
+      bm25-candidate-multiplier: 3
+      bm25-max-candidates: 60
+      doc-dedup: ${KB_RAG_HYBRID_DOC_DEDUP:true}
+
+    # 多策略检索重排（与 dev 同口径；默认关闭，重排策略/权重/超时全部走环境变量）
+    rerank-strategy:
+      enabled: ${KB_RAG_RERANK_STRATEGY_ENABLED:false}
+      strategy: ${KB_RAG_RERANK_STRATEGY:none}
+      model-timeout-ms: ${KB_RAG_RERANK_MODEL_TIMEOUT_MS:1500}
+      vector-weight: ${KB_RAG_RERANK_VECTOR_WEIGHT:0.5}
+      keyword-weight: ${KB_RAG_RERANK_KEYWORD_WEIGHT:0.3}
+      rrf-weight: ${KB_RAG_RERANK_RRF_WEIGHT:0.2}
+      max-rerank-top-n: ${KB_RAG_RERANK_MAX_TOP_N:20}
+      model-batch-size: ${KB_RAG_RERANK_MODEL_BATCH_SIZE:16}
+
+    # 知识库优先级路由（与 dev 同口径；默认 PARALLEL=兼容 P3-07，全部走环境变量）
+    #   注意：优先级序列用逗号分隔的字符串注入，如 KB_RAG_ROUTE_PRIORITY_ORDER=1001,1002,1003
+    route:
+      mode: ${KB_RAG_ROUTE_MODE:parallel}
+      priority-kb-order: ${KB_RAG_ROUTE_PRIORITY_ORDER:}
+      min-valid-chunk-count: ${KB_RAG_ROUTE_MIN_VALID_CHUNK_COUNT:1}
+      route-per-kb-timeout-ms: ${KB_RAG_ROUTE_PER_KB_TIMEOUT_MS:800}
+      max-route-depth: ${KB_RAG_ROUTE_MAX_DEPTH:3}
+      allow-degrade-penetration: ${KB_RAG_ROUTE_ALLOW_DEGRADE_PENETRATION:true}
+
+    # 分层检索缓存（Caffeine 本地一级 + Redis 二级）
+    #   与 dev 同口径，全部可被环境变量覆盖；但隔离栈 .env 默认把这些变量注释掉，
+    #   以保证 Nacos（kb-rag-cache.yml）推送的热更新不被环境变量硬覆盖。
+    #   cache-exclude-kb-ids 用逗号分隔字符串注入，如 KB_RAG_CACHE_LAYER_EXCLUDE_KB_IDS=1001,1002
+    cache:
+      layer:
+        enable: ${KB_RAG_CACHE_LAYER_ENABLE:true}
+        layer: ${KB_RAG_CACHE_LAYER_MODE:multi}
+        local-max-size: ${KB_RAG_CACHE_LAYER_LOCAL_MAX_SIZE:1000}
+        local-ttl-ms: ${KB_RAG_CACHE_LAYER_LOCAL_TTL_MS:60000}
+        redis-ttl-ms: ${KB_RAG_CACHE_LAYER_REDIS_TTL_MS:3600000}
+        redis-prefix: ${KB_RAG_CACHE_LAYER_REDIS_PREFIX:kb:rag:cache:layer}
+        warmup-enable: ${KB_RAG_CACHE_LAYER_WARMUP_ENABLE:false}
+        warmup-batch-size: ${KB_RAG_CACHE_LAYER_WARMUP_BATCH_SIZE:20}
+        invalidate-strategy: ${KB_RAG_CACHE_LAYER_INVALIDATE_STRATEGY:ttl}
+        hit-penalty: ${KB_RAG_CACHE_LAYER_HIT_PENALTY:1.0}
+        cache-exclude-score: ${KB_RAG_CACHE_LAYER_EXCLUDE_SCORE:0.0}
+        cache-exclude-kb-ids: ${KB_RAG_CACHE_LAYER_EXCLUDE_KB_IDS:}
+        # 防击穿总开关（环境变量默认留空由 compose 注释控制，避免挡住 Nacos 热更新）
+        enable-cache-protect: ${KB_RAG_CACHE_LAYER_PROTECT_ENABLE:true}
+        single-flight-max-wait-ms: ${KB_RAG_CACHE_LAYER_SINGLE_FLIGHT_WAIT_MS:150}
+        single-flight-max-concurrent: ${KB_RAG_CACHE_LAYER_SINGLE_FLIGHT_MAX_CONCURRENT:8}
+        bloom-enable: ${KB_RAG_CACHE_LAYER_BLOOM_ENABLE:true}
+        bloom-expected-insertions: ${KB_RAG_CACHE_LAYER_BLOOM_EXPECTED_INSERTIONS:100000}
+        bloom-fpp: ${KB_RAG_CACHE_LAYER_BLOOM_FPP:0.01}
+        bloom-rebuild-cron: ${KB_RAG_CACHE_LAYER_BLOOM_REBUILD_CRON:0 0 2 * * ?}
+        bloom-kb-white-list: ${KB_RAG_CACHE_LAYER_BLOOM_KB_WHITE_LIST:}
+        # ---- Redis 依赖熔断（P3-22）----
+        # 全部支持 .env 透传；默认不在 compose 里注入（环境变量优先级高于 Nacos，会挡掉热更新）
+        redis-circuit-enable: ${KB_RAG_CACHE_LAYER_REDIS_CIRCUIT_ENABLE:true}
+        failure-threshold: ${KB_RAG_CACHE_LAYER_FAILURE_THRESHOLD:5}
+        reset-wait-ms: ${KB_RAG_CACHE_LAYER_RESET_WAIT_MS:10000}
+        slow-timeout-ms: ${KB_RAG_CACHE_LAYER_SLOW_TIMEOUT_MS:200}
+        half-open-test-count: ${KB_RAG_CACHE_LAYER_HALF_OPEN_TEST_COUNT:2}
+    # 全链路 Redis 依赖「统一超时」：只约束非缓存链路的 Redis 操作
+    # 缓存链路（P3-20/P3-22）自己用 slow-timeout-ms，优先级高于本组配置
+    # 全部支持 .env 透传；默认不在 compose 注入（env 优先级高于 Nacos，会挡掉热更新）
+    redis:
+      global:
+        enable-global-timeout: ${KB_RAG_REDIS_GLOBAL_ENABLE:true}
+        default-op-timeout-ms: ${KB_RAG_REDIS_GLOBAL_DEFAULT_OP_TIMEOUT_MS:300}
+        log-warn-threshold-ms: ${KB_RAG_REDIS_GLOBAL_LOG_WARN_THRESHOLD_MS:150}
+        timeout-exclude-keys: ${KB_RAG_REDIS_GLOBAL_TIMEOUT_EXCLUDE_KEYS:}
+
+      # 请求级批量 pipeline（全部支持 .env 透传；默认不在 compose 注入，避免挡掉 Nacos 热更新）
+      batch:
+        enable-batch-pipeline: ${KB_RAG_REDIS_BATCH_ENABLE:true}
+        batch-threshold: ${KB_RAG_REDIS_BATCH_THRESHOLD:3}
+        max-batch-size: ${KB_RAG_REDIS_BATCH_MAX_SIZE:20}
+        batch-wait-nanos: ${KB_RAG_REDIS_BATCH_WAIT_NANOS:10000}
+        pipeline-exclude-keys: ${KB_RAG_REDIS_BATCH_EXCLUDE_KEYS:}
+
+      # 请求级写 pipeline（全部支持 .env 透传；默认不在 compose 注入，避免挡掉 Nacos 热更新）
+      write:
+        enable-write-pipeline: ${KB_RAG_REDIS_WRITE_ENABLE:true}
+        write-batch-threshold: ${KB_RAG_REDIS_WRITE_THRESHOLD:2}
+        max-write-batch-size: ${KB_RAG_REDIS_WRITE_MAX_SIZE:15}
+        write-flush-delay-nanos: ${KB_RAG_REDIS_WRITE_FLUSH_DELAY_NANOS:50000}
+        write-exclude-keys: ${KB_RAG_REDIS_WRITE_EXCLUDE_KEYS:kb:rag:cache}
+
+      # 读写批量 pipeline 熔断联动（全部支持 .env 透传；默认不在 compose 注入，避免挡掉 Nacos 热更新）
+      batch-circuit:
+        enable-batch-circuit-link: ${KB_RAG_REDIS_BATCH_CIRCUIT_ENABLE:true}
+        batch-fail-threshold: ${KB_RAG_REDIS_BATCH_CIRCUIT_FAIL_THRESHOLD:3}
+        batch-window-seconds: ${KB_RAG_REDIS_BATCH_CIRCUIT_WINDOW_SECONDS:10}
+        batch-open-timeout-seconds: ${KB_RAG_REDIS_BATCH_CIRCUIT_OPEN_TIMEOUT_SECONDS:30}
+        batch-half-open-test-count: ${KB_RAG_REDIS_BATCH_CIRCUIT_HALF_OPEN_TEST_COUNT:2}
+
+      # 批量熔断降级后的逐条提交：有界并发兜底（全部支持 .env 透传；默认不在 compose 注入，避免挡掉 Nacos 热更新）
+      batch-fallback-parallel:
+        enable: ${KB_RAG_BATCH_FALLBACK_PARALLEL_ENABLE:false}
+        core-pool-size: ${KB_RAG_BATCH_FALLBACK_PARALLEL_CORE_POOL_SIZE:4}
+        max-pool-size: ${KB_RAG_BATCH_FALLBACK_PARALLEL_MAX_POOL_SIZE:16}
+        queue-capacity: ${KB_RAG_BATCH_FALLBACK_PARALLEL_QUEUE_CAPACITY:256}
+        await-termination-seconds: ${KB_RAG_BATCH_FALLBACK_PARALLEL_AWAIT_TERMINATION_SECONDS:5}
+        permit-max-concurrent: ${KB_RAG_BATCH_FALLBACK_PARALLEL_PERMIT_MAX_CONCURRENT:8}
+        wrap-task-timeout: ${KB_RAG_BATCH_FALLBACK_PARALLEL_WRAP_TASK_TIMEOUT:true}
+
+      l2-write-batch:
+        # 总开关：false=保持 P3-27 原有「熔断线程池 + 即时单条写」行为
+        enable: ${KB_RAG_L2_WRITE_BATCH_ENABLE:false}
+        # 攒够多少条立即提交（1~500）
+        batch-max-size: ${KB_RAG_L2_WRITE_BATCH_MAX_SIZE:20}
+        # 队首条目排队超过该毫秒数就提前刷出（0~60000）
+        batch-flush-threshold-ms: ${KB_RAG_L2_WRITE_BATCH_FLUSH_THRESHOLD_MS:200}
+        # 请求结束是否刷出剩余条目
+        flush-on-request-end: ${KB_RAG_L2_WRITE_BATCH_FLUSH_ON_REQUEST_END:true}
+
+      # 分层缓存读时被动修复（全部支持 .env 透传；默认不在 compose 注入，避免挡掉 Nacos 热更新）
+      cache-read-repair:
+        enable: ${KB_RAG_CACHE_READ_REPAIR_ENABLE:false}
+        repair-async: ${KB_RAG_CACHE_READ_REPAIR_ASYNC:true}
+        repair-batch-max: ${KB_RAG_CACHE_READ_REPAIR_BATCH_MAX:8}
+        repair-flush-threshold-ms: ${KB_RAG_CACHE_READ_REPAIR_FLUSH_THRESHOLD_MS:300}
+
+      # 跨实例 L1 失效广播（全部支持 .env 透传；默认不在 compose 注入，避免挡掉 Nacos 热更新）
+      cache-pubsub:
+        enable: ${KB_RAG_CACHE_PUBSUB_ENABLE:false}
+        channel-name: ${KB_RAG_CACHE_PUBSUB_CHANNEL_NAME:kb:rag:cache:invalidate:broadcast}
+        local-ignore-self: ${KB_RAG_CACHE_PUBSUB_LOCAL_IGNORE_SELF:true}
+        max-listener-thread: ${KB_RAG_CACHE_PUBSUB_MAX_LISTENER_THREAD:4}
+        message-decode-timeout-ms: ${KB_RAG_CACHE_PUBSUB_MESSAGE_DECODE_TIMEOUT_MS:200}
+
+      # L1 缓存知识库反向索引（全部支持 .env 透传；默认不在 compose 注入，避免挡掉 Nacos 热更新）
+      cache-kb-index:
+        enable: ${KB_RAG_CACHE_KB_INDEX_ENABLE:false}
+        index-max-entry-per-kb: ${KB_RAG_CACHE_KB_INDEX_MAX_ENTRY_PER_KB:5000}
+        index-total-max-size: ${KB_RAG_CACHE_KB_INDEX_TOTAL_MAX_SIZE:50000}
+        index-cleanup-interval-ms: ${KB_RAG_CACHE_KB_INDEX_CLEANUP_INTERVAL_MS:30000}
+
+      # 知识库高频样本 L1 异步预热（全部支持 .env 透传；默认不在 compose 注入，避免挡掉 Nacos 热更新）
+      cache-warmup:
+        enable: ${KB_RAG_CACHE_WARMUP_ENABLE:false}
+        warmup-core-pool-size: ${KB_RAG_CACHE_WARMUP_CORE_POOL_SIZE:2}
+        warmup-max-pool-size: ${KB_RAG_CACHE_WARMUP_MAX_POOL_SIZE:4}
+        warmup-queue-capacity: ${KB_RAG_CACHE_WARMUP_QUEUE_CAPACITY:200}
+        per-kb-max-sample-count: ${KB_RAG_CACHE_WARMUP_PER_KB_MAX_SAMPLE_COUNT:100}
+        per-task-batch-size: ${KB_RAG_CACHE_WARMUP_PER_TASK_BATCH_SIZE:20}
+        per-query-timeout-ms: ${KB_RAG_CACHE_WARMUP_PER_QUERY_TIMEOUT_MS:1000}
+        warmup-expire-ratio: ${KB_RAG_CACHE_WARMUP_EXPIRE_RATIO:0.7}
+        # 报表生命周期回收（默认关闭；开启后列表查询入口懒触发，Gauge 才注册）
+        report:
+          purge:
+            enabled: ${KB_RAG_CACHE_WARMUP_REPORT_PURGE_ENABLED:false}
+            interval-minutes: ${KB_RAG_CACHE_WARMUP_REPORT_PURGE_INTERVAL_MINUTES:60}
+            retain-days: ${KB_RAG_CACHE_WARMUP_REPORT_PURGE_RETAIN_DAYS:7}
+          # 对账巡检（只读，不删数据）
+          reconcile:
+            enabled: ${KB_RAG_CACHE_WARMUP_REPORT_RECONCILE_ENABLED:true}
+            scan-batch-size: ${KB_RAG_CACHE_WARMUP_REPORT_RECONCILE_SCAN_BATCH_SIZE:200}
+            max-scan-round: ${KB_RAG_CACHE_WARMUP_REPORT_RECONCILE_MAX_SCAN_ROUND:10}
+
+      # 集群广播式预热调度（全部支持 .env 透传；默认不在 compose 注入，避免挡掉 Nacos 热更新）
+      cache-warmup-cluster:
+        enable: ${KB_RAG_CACHE_WARMUP_CLUSTER_ENABLE:false}
+        channel-name: ${KB_RAG_CACHE_WARMUP_CLUSTER_CHANNEL_NAME:rag:cache:warmup:cluster:cmd}
+        msg-expire-sec: ${KB_RAG_CACHE_WARMUP_CLUSTER_MSG_EXPIRE_SEC:60}
+        max-concurrent-dispatch: ${KB_RAG_CACHE_WARMUP_CLUSTER_MAX_CONCURRENT_DISPATCH:2}
+        allow-self-execute: ${KB_RAG_CACHE_WARMUP_CLUSTER_ALLOW_SELF_EXECUTE:true}
+        # 报表开关/存活时间/键前缀/错误摘要条数（全部支持 .env 透传，默认不注入以保住 Nacos 热更新）
+        report-enable: ${KB_RAG_CACHE_WARMUP_CLUSTER_REPORT_ENABLE:false}
+        report-ttl-sec: ${KB_RAG_CACHE_WARMUP_CLUSTER_REPORT_TTL_SEC:3600}
+        report-hash-prefix: ${KB_RAG_CACHE_WARMUP_CLUSTER_REPORT_HASH_PREFIX:kb:rag:warmup:report}
+        report-max-error-lines: ${KB_RAG_CACHE_WARMUP_CLUSTER_REPORT_MAX_ERROR_LINES:5}
+        security-enable: ${KB_RAG_CACHE_WARMUP_CLUSTER_SECURITY_ENABLE:true}
+        security-read-only-permission-code: ${KB_RAG_CACHE_WARMUP_CLUSTER_SECURITY_READ_ONLY_PERMISSION_CODE:kb:search}
+        security-context-ttl-sec: ${KB_RAG_CACHE_WARMUP_CLUSTER_SECURITY_CONTEXT_TTL_SEC:120}
+
+mybatis-plus:
+  configuration:
+    # 不打印 SQL：容器日志里逐条打印会拖慢吞吐（排查时可临时切 StdOutImpl）
+    log-impl: org.apache.ibatis.logging.nologging.NoLoggingImpl
+
+logging:
+  level:
+    root: info
+    com.enterprise.kb: info
+    org.springframework.web: info
+    org.springframework.security: info
+# ------------------------------------------------------------------
+# Actuator 端点：在健康检查/Prometheus 之外追加 rag 端点
+#   路径：GET /actuator/rag/rerank-config（只读，返回当前生效的重排配置快照）
+#   仍受 JWT 保护（SecurityConfig 只放行 health/prometheus），运维账号可访问。
+# ------------------------------------------------------------------
+management:
+  endpoints:
+    web:
+      exposure:
+        # 【E-07】isolated 放开全部运维观测端点（含 env-precheck），访问要求合法 JWT
+        include: health,info,prometheus,env-precheck,rag,cache,redis,cache-pubsub,cache-kb-index,cache-warmup,cache-warmup-cluster,cache-warmup-report,cache-warmup-reconcile
+  endpoint:
+    health:
+      # isolated 是联调环境，暴露明细便于定位依赖问题
+      show-details: always
+      group:
+        # 模型健康单独成组：/actuator/health/model
+        # 与 DB / Milvus 的依赖健康分开，避免"模型 DOWN" 把整个服务判死
+        model:
+          include: modelComponents
+
+# ------------------------------------------------------------------
+# 【E-06】isolated：开启预检（rag-dev-* 全套中间件由脚本拉起）
+#   强依赖 nacos + mysql 失败即终止；弱依赖按 SKIP 继续启动并告警。
+#   端口为本机映射端口（与 docker/isolated/.env 一致），容器内由 env 覆盖。
+# ------------------------------------------------------------------
+app:
+  env:
+    health-check:
+      enabled: true
+      strategy: SKIP
+      connect-timeout-ms: 3000
+      retry-count: 2
+      retry-backoff-ms: 500
+      # 【E-08】强弱依赖按 profile 覆盖示例（默认矩阵与 E-06 一致：nacos/mysql 强，其余弱）
+      #   取消注释即生效，修改后启动预检、runtime 探测、/actuator/health 三层聚合同时跟随。
+      #   注意：把 redis 改成强依赖意味着"缓存不可用就不让起来"，只有在缓存是硬前提时才这么做。
+      # components:
+      #   redis:
+      #     strong: true
+      # 【E-08】按需探测限流覆盖示例（默认 2 次/秒、1 秒突发 3 次）
+      # rate-limit:
+      #   enabled: true
+      #   permits-per-second: 1
+      #   window-burst: 2
+
+# ------------------------------------------------------------------
+# 【E-07】isolated：运维端点要求合法 JWT（admin/123456 登录后带 Bearer）
+#   与 dev 的区别是"免鉴权只在本机 dev 成立"；isolated 走容器网络，
+#   可能被同网段其它服务访问，因此必须校验令牌。
+# ------------------------------------------------------------------
+  actuator:
+    enabled: true
+    access-mode: TOKEN
+    custom-endpoints-enabled: true
+    runtime-health-enabled: true
+    runtime-health-cache-ms: 30000
+
+# ------------------------------------------------------------------
+# 【E-09】isolated：联通性验证时把阈值放开（默认仍然全关，不影响存量行为）
+#   要测分组限流：把 enabled 与目标分组 enabled 同时改成 true，改完重启容器
+#   （本组目前不参与 Nacos 热刷新，避免"测试脚本把线上配额改了"）。
+# ------------------------------------------------------------------
+#  base:
+#    rate-limit:
+#      enabled: true
+#      groups:
+#        BUSINESS:
+#          enabled: true
+#          permits-per-second: 100
+#          burst-capacity: 20
+#          dimension: USER_ID
+#        OPERATE:
+#          enabled: true
+#          permits-per-second: 50
+#          burst-capacity: 10
+#          dimension: IP
+
+# ------------------------------------------------------------------
+# 【E-10】isolated：联调时打开结构化日志 + 脱敏（默认仍然关闭）
+#   验证方式：取消下面注释 -> 重启 backend -> 触发一次限流（429）与一次业务异常，
+#   观察日志是否为单行 JSON，且手机号 / 邮箱已被 **** 遮住。
+# ------------------------------------------------------------------
+#  base:
+#    struct-log:
+#      enabled: true
+#      mask-enabled: true
+#      console-readable: true
+#      mask-whitelist: [traceId, spanId, timestamp, level, logger, path, ip, userId, group, dimension, key, errorCode, maskFields, extra, elapsedMs]
+#      rules:
+#        - fieldName: null
+#          regex: "(?<!\\d)(1[3-9]\\d)\\d{4}(\\d{4})(?!\\d)"
+#          replacement: "$1****$2"
+#          enabled: true
+#        - fieldName: mobile
+#          regex: ".+"
+#          replacement: "***"
+#          enabled: true
+
+# ------------------------------------------------------------------
+# 【E-11】isolated：联调时放宽指标治理（默认沿用 base 的开启 + 2000 阈值）
+#   取消下面注释可把阈值调小，快速看到高基数告警与 metrics-meta 标记；
+#   白名单保持 base 的默认清单——放开白名单等于放弃防爆炸的第一道闸。
+# ------------------------------------------------------------------
+#  base:
+#    metrics:
+#      enabled: true
+#      high-cardinality-check-enabled: true
+#      high-cardinality-threshold: 50
+#      deprecated-export-enabled: true
+#      # 验证时可显式暴露元信息端点（默认不暴露）
+# management:
+#  endpoints:
+#    web:
+#      exposure:
+#        include: health,prometheus,rag,cache,redis,metrics-meta
+
+# ------------------------------------------------------------------
+# 【E-12】isolated：链路追踪示例（默认仍是关闭，验证时取消注释即可）
+#   全采样 + 不导出，避免隔离环境依赖 Zipkin；日志里可直接看到 32 位 traceId/spanId。
+# ------------------------------------------------------------------
+#  base:
+#    tracing:
+#      enabled: true
+#      sampler-type: RATIO
+#      sample-ratio: 1.0
+#      auto-span-controller: true
+#      auto-span-scheduler: false
+#      zipkin:
+#        enabled: false
+# 【E-13】需要看真实瀑布图时，用隔离栈的可选 zipkin 服务：
+#   docker compose ... --profile zipkin up -d zipkin     # UI: http://127.0.0.1:19411
+# 然后把上面的 zipkin 段改成 enabled: true + endpoint:
+#   endpoint: http://zipkin:9411/api/v2/spans
+# 采样比率可在 Nacos 的 kb-rag-tracing.yml 里改，热刷新后新请求立即按新比率采样。
+#
+# 验证时可显式暴露追踪元信息端点（默认不暴露）：
+# management:
+#  endpoints:
+#    web:
+#      exposure:
+#        include: health,prometheus,rag,cache,redis,tracing-meta
+
+# ----------------------------------------------------------------------
+# 混合检索示例（隔离栈开箱验证用，取消注释后无需重启——
+#   RetrievalProperties 带 @RefreshScope，可经 Nacos kb-rag-retrieval.yml 热改）
+#
+#   环境变量映射：APP_RAG_RETRIEVAL_ENABLED / _STRATEGY / _FUSION / _RRF_K
+#   S2 场景（双路 RRF）：enabled=true + strategy=MIX
+#   S3 场景（阈值拦截）：rerank.threshold=0.2 以上
+# ----------------------------------------------------------------------
+# app:
+#   rag:
+#     retrieval:
+#       enabled: true
+#       strategy: MIX
+#       fusion: RRF
+#       rrf-k: 60
+#       vector:
+#         enabled: true
+#         weight: 1.0
+#       bm25:
+#         enabled: true
+#         weight: 0.5
+#       rerank:
+#         top-k: 10
+#         threshold: 0.2
+
+# Milvus 懒初始化重试（隔离栈：容器编排下 Milvus 可能比后端晚就绪，
+# 重试次数给足 3 次、退避 500ms；验证"停机不阻断启动"时把 cooldown 调大更直观）
+# kb:
+#   milvus:
+#     retry:
+#       max-attempts: 3
+#       backoff-ms: 500
+#       failure-cooldown-ms: 5000
+#
+# 缓存指纹开关（隔离验证 S1/S2 用：S1 关掉看是否回到 P4-01 口径，S2 打开看不同融合是否分键）
+# app:
+#   rag:
+#     retrieval:
+#       cache:
+#         fingerprint-enabled: true
+
+# 检索历史异步落库兜底（隔离栈样例：验证重试与死信时把间隔压到 5s）
+#app:
+#  rag:
+#    retrieval-history:
+#      enabled: true
+#      max-retries: 2
+#      retry-interval-ms: 5000
+#      retry-batch-size: 20
+#      dead-letter-threshold: 10
+#      # 死信保留天数（默认 7）：超过即自动标 DISCARDED，兜底用
+#      dead-letter-ttl-days: 7
+#      # 自动过期丢弃开关（默认 true）
+#      auto-discard-enabled: true
+#      # 丢弃前导出 CSV 兜底（默认 false；先给容器挂持久卷再打开，导出失败不阻断丢弃）
+#      auto-discard-export-before: false
+#      dead-letter-export-dir: data/outbox-backup
+#      # 死信 CSV 归档模式：local（默认，本地卷即归档）/ minio（上传对象存储）
+#      archive-mode: local
+#      # 仅在 archive-mode=minio 时生效：配了 endpoint 就建专用客户端；access-key/secret-key 为空回退 kb.storage.*
+#      # minio.endpoint: http://127.0.0.1:9000
+#      # minio.bucket: kb-dead-archive
+
+  # ------------------------------------------------------------------
+  # 版本化迁移：隔离栈默认开启，消除"新增 SQL 必须手工 docker exec 导入"的缺口。
+  #   存量库（已有 sys_user、迁移表为空）由 SchemaMigrationRunner 的"基线接管"登记为已执行，
+  #   不会重复执行 CREATE/ALTER；新增脚本（如 34-*、35-*）才会真正执行。
+  #   如需排查迁移本身，可设 APP_MIGRATION_ENABLED=false 暂时跳过（此时新表/新列需手工导入）。
+  #   注意：本块必须留在文件末尾且缩进两格——中间插入会把上面 health-check 的子键截断。
+  # ------------------------------------------------------------------
+  migration:
+    enabled: ${APP_MIGRATION_ENABLED:true}
+    fail-on-error: ${APP_MIGRATION_FAIL_ON_ERROR:true}
+
+  # ------------------------------------------------------------------
+  # RAG 模型层：隔离栈默认走本地 ONNX（BGE 量化版，512 维）
+  #   首次启动自动从 hf-mirror 下载（模型约 24MB + 词表 110KB），之后完全离线。
+  #   关闭下载时只读 models 卷；文件缺失则模型健康 DOWN，allow-fallback=false 时检索直接报错。
+      # 集合重建门控（默认关闭；打开后仍需 confirm=true 且维度一致）
+      #   collection-rebuild:
+      #     enabled: false
+  # ------------------------------------------------------------------
+  rag:
+    model:
+      embedding-provider: ${RAG_MODEL_EMBEDDING_PROVIDER:onnx-bge-m3}
+      rerank-provider: ${RAG_MODEL_RERANK_PROVIDER:none}
+      allow-fallback: ${RAG_MODEL_ALLOW_FALLBACK:false}
+      onnx:
+        model-cache-dir: ${RAG_MODEL_ONNX_CACHE_DIR:/app/data/models}
+        download-enabled: ${RAG_MODEL_ONNX_DOWNLOAD_ENABLED:true}
+        embedding-model-file: ${RAG_MODEL_ONNX_EMBEDDING_FILE:bge-small-zh-v1.5.onnx}
+        embedding-model-url: ${RAG_MODEL_ONNX_EMBEDDING_URL:https://hf-mirror.com/Xenova/bge-small-zh-v1.5/resolve/main/onnx/model_quantized.onnx}
+        embedding-md5: ${RAG_MODEL_ONNX_EMBEDDING_MD5:}
+        rerank-model-file: ${RAG_MODEL_ONNX_RERANK_FILE:bge-reranker-base.onnx}
+        rerank-model-url: ${RAG_MODEL_ONNX_RERANK_URL:https://hf-mirror.com/Xenova/bge-reranker-base/resolve/main/onnx/model_quantized.onnx}
+        rerank-md5: ${RAG_MODEL_ONNX_RERANK_MD5:}
+        vocab-file: ${RAG_MODEL_ONNX_VOCAB_FILE:vocab.txt}
+        vocab-url: ${RAG_MODEL_ONNX_VOCAB_URL:https://hf-mirror.com/BAAI/bge-small-zh-v1.5/resolve/main/vocab.txt}
+        tokenizer: ${RAG_MODEL_ONNX_TOKENIZER:wordpiece}
+        dimension: ${RAG_MODEL_ONNX_DIMENSION:512}
+        max-seq-len: ${RAG_MODEL_ONNX_MAX_SEQ_LEN:256}
+        batch-size: ${RAG_MODEL_ONNX_BATCH_SIZE:8}
+        intra-op-threads: ${RAG_MODEL_ONNX_INTRA_THREADS:2}
+        inter-op-threads: ${RAG_MODEL_ONNX_INTER_THREADS:1}
+        inference-timeout-ms: ${RAG_MODEL_ONNX_INFERENCE_TIMEOUT_MS:8000}
+        download-timeout-ms: ${RAG_MODEL_ONNX_DOWNLOAD_TIMEOUT_MS:120000}

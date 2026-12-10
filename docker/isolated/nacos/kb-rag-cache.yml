@@ -1,0 +1,105 @@
+# =====================================================================
+# 【P3-20】Nacos 配置样例：分层检索缓存
+# ---------------------------------------------------------------------
+# 用法（隔离环境）：
+#   1) Nacos 控制台 → 配置管理 → 新建配置
+#        Data ID : kb-rag-cache.yml
+#        Group   : DEFAULT_GROUP
+#        格式    : YAML
+#      内容    : 本文件去掉这行以上注释后的 `kb:` 树
+#   2) 或直接调 OpenAPI（隔离栈 Nacos 端口见 .env 的 RAG_DEV_NACOS_PORT，默认 28848）：
+#        curl -X POST 'http://127.0.0.1:28848/nacos/v1/cs/configs' \
+#          -d 'dataId=kb-rag-cache.yml' -d 'group=DEFAULT_GROUP' -d 'type=yaml' \
+#          --data-urlencode 'content@kb-rag-cache.yml'
+#   3) 后端 6 秒内自动热刷新（ApplicationListener<EnvironmentChangeEvent>），无需重启。
+#
+# 优先级：系统环境变量 > Nacos（本文件） > application-*.yml 默认值。
+#   因此隔离栈 .env 里的 KB_RAG_CACHE_LAYER_* 默认全部注释，
+#   否则环境变量会把这里的推送值硬覆盖掉，看起来像"热更新失效"。
+#
+# 校验规则（不满足则整份配置被拒绝，沿用上一版快照，只打 WARN）：
+#   - layer 仅允许 single / multi
+#   - multi 模式下 redis-ttl-ms 必须 > 0
+#   - local-max-size / local-ttl-ms / redis-ttl-ms / warmup-batch-size 不能为 0 或负数
+#   - invalidate-strategy 仅允许 ttl / manual / on-kb-update
+#   - cache-exclude-kb-ids 里不允许出现 0 或负数
+#   - hit-penalty / cache-exclude-score 落在 [0,1]
+# =====================================================================
+kb:
+  rag:
+    cache:
+      layer:
+        # 分层缓存总开关：false → 完全按 P3-02 单层（仅 Redis）行为
+        enable: true
+        # 分层模式：single（仅 Redis）| multi（Caffeine 本地一级 + Redis 二级）
+        layer: multi
+        # 本地一级缓存最大条目（Caffeine W-TinyLFU 淘汰）
+        local-max-size: 1000
+        # 本地一级缓存 TTL（毫秒）：短 TTL 保证 L2 写入尽快可见，又减少 Redis 往返
+        local-ttl-ms: 60000
+        # Redis 二级缓存 TTL（毫秒）
+        redis-ttl-ms: 3600000
+        # Redis key 前缀（与 P3-02 的 kb.rag.cache.key-prefix 相互独立）
+        redis-prefix: kb:rag:cache:layer
+        # 预热开关（预热接口 / 启动预热受此约束）
+        warmup-enable: false
+        # 预热批量大小（每批提交的查询条数，同时作为限速粒度）
+        warmup-batch-size: 20
+        # 失效策略：ttl（仅 TTL）| manual（仅主动失效接口）| on-kb-update（库内容变更主动失效 + TTL 兜底）
+        invalidate-strategy: ttl
+        # 命中惩罚系数：看板折算命中收益用（1.0=不惩罚）
+        hit-penalty: 1.0
+        # 结果分数低于该值时不写入缓存（0=不启用）
+        cache-exclude-score: 0.0
+        # 这些知识库范围内的检索结果不写入缓存（实时性要求高的库）
+        cache-exclude-kb-ids: []
+
+        # ----------------------------------------------------------------
+        # 【P3-21】缓存防击穿：single-flight + 布隆预过滤
+        #   enable-cache-protect=false 时完全回到 P3-20 行为（不等待、不跳读）
+        # ----------------------------------------------------------------
+        # 防击穿总开关
+        enable-cache-protect: true
+        # single-flight 最长等待（毫秒）：超时放行回源
+        single-flight-max-wait-ms: 150
+        # 同一 key 最多等待者数量：超限直接放行（拒绝排队）
+        single-flight-max-concurrent: 8
+        # 布隆预过滤开关（只拦"一定不存在"，不替代缓存命中判断）
+        bloom-enable: true
+        # 布隆预估插入量
+        bloom-expected-insertions: 100000
+        # 布隆误判率（0~1 开区间）
+        bloom-fpp: 0.01
+        # 定时重建 cron（每天凌晨 2 点）
+        bloom-rebuild-cron: 0 0 2 * * ?
+        # 参与布隆预过滤的知识库白名单（空=不使用布隆）
+        bloom-kb-white-list: []
+        # ---- Redis 依赖熔断（P3-22）----
+        # 熔断总开关（false=不统计失败、不拒绝，等价 P3-21 行为）
+        redis-circuit-enable: true
+        # 连续失败阈值（只统计 L2 的异常与超时；达到后 OPEN，直接跳过 Redis）
+        failure-threshold: 5
+        # OPEN 等待时长（毫秒），到期后进入 HALF_OPEN
+        reset-wait-ms: 10000
+        # 单次 Redis 操作超时（毫秒），超时按未命中/未写入降级
+        slow-timeout-ms: 200
+        # 半开阶段试探数（全部成功才恢复 CLOSED；任一失败立即重新 OPEN）
+        half-open-test-count: 2
+        # ---- 报表生命周期回收（P3-42）---- 与 P3-34 的 report-ttl-sec 分工：TTL 管"单条自动过期"，这里管"批量清旧账"
+        report:
+          purge:
+            # 自动回收开关（false=只能手工 ?action=purge；关闭时 Gauge 不注册、零开销）
+            enabled: false
+            # 检查周期（分钟，1~1440）：列表查询入口懒触发，同一实例两次回收的最小间隔
+            interval-minutes: 60
+            # 保留天数（1~90）：submitTime 早于 now-retain-days 的报表会被回收
+            retain-days: 7
+          # ---- 【P3-44】对账巡检（只读，不删任何东西）----
+          # 用途：比对 index ZSet 与 report Hash，输出"索引残留 / 孤立 Hash"两类孤儿清单
+          reconcile:
+            # 开关（false=接口直接返回 disabled，Redis 一次都不扫）
+            enabled: true
+            # 每批扫描条数（1~500）：ZRANGE 页大小 + SCAN COUNT
+            scan-batch-size: 200
+            # 最多扫描轮次（1~20）：两条链路合计，触达即截断并标记 hitMaxScanRound
+            max-scan-round: 10
